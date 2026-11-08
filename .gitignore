@@ -1,0 +1,11 @@
+# Build output
+release/
+build/
+*.spec
+
+# Python
+__pycache__/
+*.pyc
+
+# Local settings from running the script directly (the installed app uses %APPDATA%\MediaFocus)
+config.json
