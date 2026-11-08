@@ -20,6 +20,7 @@ import json
 import os
 import sys
 import threading
+import time
 import traceback
 import winreg
 from collections.abc import Callable
@@ -90,6 +91,28 @@ def pretty_name(aumid: str) -> str:
     if name.lower().endswith(".exe"):
         name = name[:-4]
     return name.split(".")[-1] if "_" not in name else name.split("_")[0]
+
+
+def log_exception(context: str, exc_info: tuple | None = None) -> None:
+    """Append a timestamped traceback to :data:`LOG_PATH` (and stderr, if any).
+
+    Args:
+        context: One-line description of what failed.
+        exc_info: ``(type, value, traceback)``; defaults to the exception
+            currently being handled.
+    """
+    exc_type, exc, tb = exc_info or sys.exc_info()
+    text = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {context}\n" + "".join(
+        traceback.format_exception(exc_type, exc, tb)
+    )
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(text)
+    except OSError:
+        pass
+    if sys.stderr:  # None under pythonw / the windowed exe
+        sys.stderr.write(text)
 
 
 # ---------------------------------------------------------------- config
@@ -179,11 +202,13 @@ class Media:
     """
 
     def __init__(self, on_change: Callable[[], None]) -> None:
-        """Start the asyncio thread and wait (up to 10 s) for the first refresh.
+        """Set up empty state. Nothing runs, and ``on_change`` is never called,
+        until :meth:`start`, so the owner can finish storing this object first.
 
         Args:
             on_change: Called after a refresh whenever the set of apps or their
-                titles changed. Runs on the asyncio thread.
+                titles changed. Runs on the asyncio thread; exceptions it raises
+                are logged, not propagated.
         """
         self.on_change = on_change
         self.loop = asyncio.new_event_loop()
@@ -191,14 +216,25 @@ class Media:
         self.sessions: dict[str, list[Session]] = {}
         self.titles: dict[str, str] = {}
         self._ready = threading.Event()
-        threading.Thread(target=self._run, daemon=True).start()
+
+    def start(self) -> None:
+        """Start the asyncio thread and wait (up to 10 s) for the first refresh."""
+        threading.Thread(target=self._run, name="media-asyncio", daemon=True).start()
         self._ready.wait(10)
 
     def _run(self) -> None:
-        """Thread entry point: initialize, signal readiness, run the loop forever."""
+        """Thread entry point: initialize, signal readiness, run the loop forever.
+
+        The loop keeps running even if initialization fails, so :meth:`send`
+        never hands work to a dead loop.
+        """
         asyncio.set_event_loop(self.loop)
-        self.loop.run_until_complete(self._init())
-        self._ready.set()
+        try:
+            self.loop.run_until_complete(self._init())
+        except Exception:
+            log_exception("Media initialization failed")
+        finally:
+            self._ready.set()
         self.loop.run_forever()
 
     async def _init(self) -> None:
@@ -248,7 +284,10 @@ class Media:
         changed = (sessions.keys() != self.sessions.keys()) or titles != self.titles
         self.sessions, self.titles = sessions, titles
         if changed:
-            self.on_change()
+            try:
+                self.on_change()
+            except Exception:  # a UI error must never take down the media loop
+                log_exception("on_change callback failed")
 
     @staticmethod
     def _playing(s: Session) -> bool:
@@ -429,6 +468,9 @@ class App:
             APP_NAME, make_icon(False), APP_NAME, pystray.Menu(self._menu_items)
         )
         self.media = Media(on_change=self._refresh_ui)
+        # Start only after self.media is assigned: the first refresh calls
+        # _refresh_ui, which reads self.media.
+        self.media.start()
         self.hook = MediaKeyHook(
             should_capture=lambda vk: self.media.has(self.target),
             on_key=self._on_key,
@@ -453,13 +495,9 @@ class App:
         self._refresh_ui()
 
     def _refresh_ui(self) -> None:
-        """Update the tray icon color, tooltip, and menu to match current state.
-
-        May run before :attr:`media` exists (``Media`` fires ``on_change``
-        during its own construction), hence the ``hasattr`` guard.
-        """
+        """Update the tray icon color, tooltip, and menu to match current state."""
         t = self.target
-        active = self.media.has(t) if hasattr(self, "media") else False
+        active = self.media.has(t)
         if t is None:
             tip = "Media keys: Windows default"
         elif active:
@@ -485,7 +523,7 @@ class App:
             ),
             pystray.Menu.SEPARATOR,
         ]
-        apps = list(self.media.sessions) if hasattr(self, "media") else []
+        apps = list(self.media.sessions)
         if self.target and self.target not in apps:
             apps.append(self.target)
         if not apps:
@@ -542,12 +580,15 @@ def main() -> None:
     """Entry point: enforce a single instance, run the app, log crashes to disk."""
     if not single_instance():
         return
+    # Background-thread crashes would otherwise vanish (no console in the exe).
+    threading.excepthook = lambda args: log_exception(
+        f"Uncaught exception in thread {args.thread.name if args.thread else '?'}",
+        (args.exc_type, args.exc_value, args.exc_traceback),
+    )
     try:
         App().run()
     except Exception:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            traceback.print_exc(file=f)
+        log_exception("App crashed")
         raise
 
 

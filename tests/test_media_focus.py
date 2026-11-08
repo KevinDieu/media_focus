@@ -106,10 +106,11 @@ def test_pretty_name(aumid, expected):
 
 @pytest.fixture
 def config_dir(tmp_path, monkeypatch):
-    """Point the config at a temp directory."""
+    """Point the config and error log at a temp directory."""
     d = tmp_path / "MediaFocus"
     monkeypatch.setattr(mf, "DATA_DIR", d)
     monkeypatch.setattr(mf, "CONFIG_PATH", d / "config.json")
+    monkeypatch.setattr(mf, "LOG_PATH", d / "error.log")
     return d
 
 
@@ -238,6 +239,17 @@ def test_refresh_title_omits_missing_parts_and_none_properties():
     assert set(m.sessions) == {"a", "b", "c"}
 
 
+def test_refresh_survives_and_logs_on_change_errors(config_dir):
+    def broken_ui():
+        raise AttributeError("'App' object has no attribute 'media'")
+
+    m = make_media([FakeSession("a", title="Song")], on_change=broken_ui)
+    asyncio.run(m.refresh())  # must not raise: that would kill the media loop
+    assert m.has("a") and m.titles == {"a": "Song"}
+    log = (config_dir / "error.log").read_text(encoding="utf-8")
+    assert "on_change callback failed" in log and "no attribute 'media'" in log
+
+
 def test_refresh_calls_on_change_only_when_something_changed():
     changes = []
     sessions = [FakeSession("a", title="Song 1")]
@@ -320,6 +332,37 @@ def make_app(target, sessions=None, titles=None):
     )
     app.media.send = lambda aumid, vk: app.media.sent.append((aumid, vk))
     return app
+
+
+def test_app_init_with_pinned_target_survives_first_refresh(config_dir, monkeypatch):
+    """Regression: the first refresh fired _refresh_ui before App.media existed.
+
+    With a pinned target, the menu builder touched self.media, raised, and the
+    exception killed the media loop, so media keys were swallowed but never sent.
+    """
+    mf.save_config({"target": "Spotify.exe"})
+
+    class StartingMedia(mf.Media):
+        def start(self):  # simulate the first refresh finding sessions immediately
+            self.sessions = {"Spotify.exe": [object()]}
+            self.titles = {"Spotify.exe": "Artist - Song"}
+            self.on_change()
+
+    class FakeIcon:
+        def __init__(self, name, icon, title, menu):
+            self.menu = menu
+
+        def update_menu(self):
+            list(self.menu.items)  # build the menu, as pystray does
+
+    monkeypatch.setattr(mf, "Media", StartingMedia)
+    monkeypatch.setattr(mf, "MediaKeyHook", lambda **kw: None)
+    monkeypatch.setattr(mf.pystray, "Icon", FakeIcon)
+
+    app = mf.App()
+    assert app.media.has("Spotify.exe")
+    assert app.icon.title == "Media keys -> Spotify"
+    assert not (config_dir / "error.log").exists()
 
 
 def menu_labels(app):
