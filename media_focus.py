@@ -6,7 +6,12 @@ hook and sends them straight to the chosen app's Windows media session
 guess. If the pinned app has no media session open, the key passes through to
 Windows as usual.
 
-Run with pythonw.exe to avoid a console window.
+Threads:
+    main     -- pystray's tray icon and menu (Win32 message loop).
+    hook     -- the low-level keyboard hook and its own message loop.
+    asyncio  -- all WinRT media-session calls, owned by :class:`Media`.
+
+Run with pythonw.exe (or the packaged MediaFocus.exe) to avoid a console window.
 """
 
 import asyncio
@@ -17,13 +22,20 @@ import sys
 import threading
 import traceback
 import winreg
+from collections.abc import Callable
 from ctypes import wintypes
 from pathlib import Path
+from typing import TypedDict
 
 import pystray
 from PIL import Image, ImageDraw
 from winrt.windows.media.control import (
+    GlobalSystemMediaTransportControlsSession as Session,
+)
+from winrt.windows.media.control import (
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
+)
+from winrt.windows.media.control import (
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 )
 
@@ -37,23 +49,44 @@ VK_MEDIA_NEXT_TRACK = 0xB0
 VK_MEDIA_PREV_TRACK = 0xB1
 VK_MEDIA_STOP = 0xB2
 VK_MEDIA_PLAY_PAUSE = 0xB3
-MEDIA_KEYS = {VK_MEDIA_NEXT_TRACK, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MEDIA_PLAY_PAUSE}
+MEDIA_KEYS: frozenset[int] = frozenset(
+    {
+        VK_MEDIA_NEXT_TRACK,
+        VK_MEDIA_PREV_TRACK,
+        VK_MEDIA_STOP,
+        VK_MEDIA_PLAY_PAUSE,
+    }
+)
 
 # Friendly names for AppUserModelIDs that aren't self-explanatory.
-KNOWN_APPS = {
+KNOWN_APPS: dict[str, str] = {
     "308046B0AF4A39CB": "Firefox",
     "chrome": "Chrome",
     "msedge": "Edge",
     "Spotify.exe": "Spotify",
     "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic": "Media Player",
     "Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo": "Movies & TV",
+    # All Android apps share the subsystem's single session ID.
+    "MicrosoftCorporationII.WindowsSubsystemForAndroid_8wekyb3d8bbwe!App": "Android apps",
 }
 
 
 def pretty_name(aumid: str) -> str:
+    """Turn an AppUserModelID into a short, human-readable app name.
+
+    Uses :data:`KNOWN_APPS` first, then falls back to heuristics:
+    ``"Spotify.exe"`` -> ``"Spotify"``, and for packaged apps of the form
+    ``"Publisher.App_hash!AppId"`` it keeps the most meaningful segment.
+
+    Args:
+        aumid: The session's ``source_app_user_model_id``.
+
+    Returns:
+        A display name for menus and tooltips.
+    """
     if aumid in KNOWN_APPS:
         return KNOWN_APPS[aumid]
-    name = aumid.split("!")[-1]           # packaged apps: Package_hash!AppId
+    name = aumid.split("!")[-1]  # packaged apps: Package_hash!AppId
     if name.lower().endswith(".exe"):
         name = name[:-4]
     return name.split(".")[-1] if "_" not in name else name.split("_")[0]
@@ -61,22 +94,39 @@ def pretty_name(aumid: str) -> str:
 
 # ---------------------------------------------------------------- config
 
-def load_config() -> dict:
+
+class Config(TypedDict):
+    """Persisted settings, stored as JSON at :data:`CONFIG_PATH`."""
+
+    target: str | None
+    """AppUserModelID of the pinned app, or ``None`` for Windows' default routing."""
+
+
+def load_config() -> Config:
+    """Read the saved config, or return defaults if it's missing or corrupt."""
     try:
         return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {"target": None}
 
 
-def save_config(cfg: dict) -> None:
+def save_config(cfg: Config) -> None:
+    """Write the config to disk, creating the data directory if needed."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
 
 # ---------------------------------------------------------------- autostart
 
+
 def autostart_command() -> str:
-    if getattr(sys, "frozen", False):          # packaged MediaFocus.exe
+    """Build the command line that the login Run key should execute.
+
+    For the packaged exe this is just the exe itself. When running as a
+    script, it prefers ``pythonw.exe`` next to the current interpreter so no
+    console window appears at login.
+    """
+    if getattr(sys, "frozen", False):  # packaged MediaFocus.exe
         return f'"{Path(sys.executable).resolve()}"'
     exe = Path(sys.executable)
     pyw = exe.with_name("pythonw.exe")
@@ -84,6 +134,7 @@ def autostart_command() -> str:
 
 
 def autostart_enabled() -> bool:
+    """Return whether a MediaFocus entry exists in the current user's Run key."""
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
             winreg.QueryValueEx(k, APP_NAME)
@@ -93,7 +144,14 @@ def autostart_enabled() -> bool:
 
 
 def set_autostart(enabled: bool) -> None:
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+    """Add or remove the MediaFocus entry in ``HKCU\\...\\Run``.
+
+    Args:
+        enabled: ``True`` to start at login, ``False`` to stop doing so.
+    """
+    with winreg.OpenKey(
+        winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
+    ) as k:
         if enabled:
             winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, autostart_command())
         else:
@@ -105,47 +163,83 @@ def set_autostart(enabled: bool) -> None:
 
 # ---------------------------------------------------------------- media sessions
 
-class Media:
-    """Owns the asyncio loop and the cached list of media sessions."""
 
-    def __init__(self, on_change):
+class Media:
+    """Owns the asyncio loop and a cached snapshot of Windows media sessions.
+
+    All WinRT calls run on a private asyncio thread. Other threads read the
+    cached :attr:`sessions` dict (cheap and non-blocking, which the keyboard
+    hook needs) and submit work with :meth:`send`.
+
+    Attributes:
+        sessions: AppUserModelID -> sessions for that app. One app can own
+            several sessions (e.g. multiple browser tabs).
+        titles: AppUserModelID -> ``"Artist - Title"`` of what it's playing,
+            preferring a session that is currently playing.
+    """
+
+    def __init__(self, on_change: Callable[[], None]) -> None:
+        """Start the asyncio thread and wait (up to 10 s) for the first refresh.
+
+        Args:
+            on_change: Called after a refresh whenever the set of apps or their
+                titles changed. Runs on the asyncio thread.
+        """
         self.on_change = on_change
         self.loop = asyncio.new_event_loop()
-        self.manager = None
-        self.sessions = {}      # aumid -> list[session]
-        self.titles = {}        # aumid -> "Artist - Title"
+        self.manager: SessionManager | None = None
+        self.sessions: dict[str, list[Session]] = {}
+        self.titles: dict[str, str] = {}
         self._ready = threading.Event()
         threading.Thread(target=self._run, daemon=True).start()
         self._ready.wait(10)
 
-    def _run(self):
+    def _run(self) -> None:
+        """Thread entry point: initialize, signal readiness, run the loop forever."""
         asyncio.set_event_loop(self.loop)
         self.loop.run_until_complete(self._init())
         self._ready.set()
         self.loop.run_forever()
 
-    async def _init(self):
+    async def _init(self) -> None:
+        """Get the session manager, subscribe to changes, and start polling."""
         self.manager = await SessionManager.request_async()
+        # WinRT fires this on a thread-pool thread; hop back onto our loop.
         self.manager.add_sessions_changed(
-            lambda *_: self.loop.call_soon_threadsafe(self._schedule_refresh))
+            lambda *_: self.loop.call_soon_threadsafe(self._schedule_refresh)
+        )
         await self.refresh()
         self.loop.create_task(self._poll())
 
-    def _schedule_refresh(self):
+    def _schedule_refresh(self) -> None:
+        """Queue a :meth:`refresh` on the loop (must be called on the loop thread)."""
         self.loop.create_task(self.refresh())
 
-    async def _poll(self):
-        while True:  # catches title changes; session add/remove also comes via the event
+    async def _poll(self) -> None:
+        """Refresh every 3 s to catch track/title changes.
+
+        Sessions appearing or disappearing also arrive via the
+        ``sessions_changed`` event; this loop covers everything else.
+        """
+        while True:
             await asyncio.sleep(3)
             await self.refresh()
 
-    async def refresh(self):
-        sessions, titles = {}, {}
+    async def refresh(self) -> None:
+        """Rebuild :attr:`sessions` and :attr:`titles` from the session manager.
+
+        Calls :attr:`on_change` if the set of apps or any title changed.
+        """
+        assert self.manager is not None
+        sessions: dict[str, list[Session]] = {}
+        titles: dict[str, str] = {}
         for s in self.manager.get_sessions():
             aumid = s.source_app_user_model_id
             sessions.setdefault(aumid, []).append(s)
             try:
                 p = await s.try_get_media_properties_async()
+                if p is None:
+                    continue
                 t = " - ".join(x for x in (p.artist, p.title) if x)
                 if t and (aumid not in titles or self._playing(s)):
                     titles[aumid] = t
@@ -157,19 +251,31 @@ class Media:
             self.on_change()
 
     @staticmethod
-    def _playing(s) -> bool:
+    def _playing(s: Session) -> bool:
+        """Return whether a session is currently playing (``False`` on any error)."""
         try:
             return s.get_playback_info().playback_status == Status.PLAYING
         except Exception:
             return False
 
-    def has(self, aumid) -> bool:
+    def has(self, aumid: str | None) -> bool:
+        """Return whether ``aumid`` currently has at least one media session.
+
+        Safe to call from any thread; reads only the cached snapshot.
+        """
         return bool(aumid) and aumid in self.sessions
 
-    def send(self, aumid, vk):
+    def send(self, aumid: str, vk: int) -> None:
+        """Asynchronously deliver a media key to an app. Returns immediately.
+
+        Args:
+            aumid: Target app's AppUserModelID.
+            vk: One of the ``VK_MEDIA_*`` virtual-key codes.
+        """
         asyncio.run_coroutine_threadsafe(self._send(aumid, vk), self.loop)
 
-    async def _send(self, aumid, vk):
+    async def _send(self, aumid: str, vk: int) -> None:
+        """Perform the media action for ``vk`` on ``aumid``'s session, then refresh."""
         group = self.sessions.get(aumid) or []
         if not group:
             return
@@ -197,31 +303,84 @@ LRESULT = ctypes.c_ssize_t
 
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [("vkCode", wintypes.DWORD), ("scanCode", wintypes.DWORD),
-                ("flags", wintypes.DWORD), ("time", wintypes.DWORD),
-                ("dwExtraInfo", ctypes.c_size_t)]
+    """Win32 ``KBDLLHOOKSTRUCT``: the key event a low-level keyboard hook receives."""
+
+    _fields_ = [
+        ("vkCode", wintypes.DWORD),
+        ("scanCode", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
 
 
+# Explicit signatures so 64-bit handles/LPARAMs aren't truncated to 32-bit ints.
 HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-user32.SetWindowsHookExW.argtypes = (ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD)
+user32.SetWindowsHookExW.argtypes = (
+    ctypes.c_int,
+    HOOKPROC,
+    wintypes.HINSTANCE,
+    wintypes.DWORD,
+)
 user32.SetWindowsHookExW.restype = wintypes.HHOOK
-user32.CallNextHookEx.argtypes = (wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+user32.CallNextHookEx.argtypes = (
+    wintypes.HHOOK,
+    ctypes.c_int,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+)
 user32.CallNextHookEx.restype = LRESULT
-user32.GetMessageW.argtypes = (ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT)
+user32.GetMessageW.argtypes = (
+    ctypes.POINTER(wintypes.MSG),
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.UINT,
+)
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+kernel32.CreateMutexW.restype = wintypes.HANDLE
 
 
 class MediaKeyHook:
-    def __init__(self, should_capture, on_key):
-        self.should_capture = should_capture   # (vk) -> bool, must be fast
-        self.on_key = on_key                   # (vk) -> None
-        self._swallowed = set()                # keys whose keydown we ate, so we eat the keyup too
-        self._proc = HOOKPROC(self._callback)  # keep a reference alive
+    """System-wide low-level keyboard hook that can swallow media keys.
+
+    Runs on its own thread with its own message loop (a ``WH_KEYBOARD_LL``
+    hook is only called while its installing thread pumps messages). Windows
+    silently removes hooks that respond too slowly, so the callback must not
+    block: it only consults ``should_capture`` and hands off to ``on_key``.
+    """
+
+    def __init__(
+        self,
+        should_capture: Callable[[int], bool],
+        on_key: Callable[[int], None],
+    ) -> None:
+        """Install the hook on a new daemon thread.
+
+        Args:
+            should_capture: Given a ``VK_MEDIA_*`` code, return ``True`` to
+                swallow the key. Must be fast and non-blocking.
+            on_key: Called with the code of each swallowed key-down. Must be
+                fast; schedule real work elsewhere.
+        """
+        self.should_capture = should_capture
+        self.on_key = on_key
+        self._swallowed: set[int] = set()  # keys whose keydown we ate, so we eat the keyup too
+        self._proc = HOOKPROC(self._callback)  # keep a reference so ctypes doesn't free it
         threading.Thread(target=self._run, daemon=True).start()
 
-    def _callback(self, code, wparam, lparam):
+    def _callback(self, code: int, wparam: int, lparam: int) -> int:
+        """``LowLevelKeyboardProc``: decide whether to swallow each key event.
+
+        Args:
+            code: Hook code; only ``0`` (``HC_ACTION``) may be processed.
+            wparam: The keyboard message (``WM_KEYDOWN``, ``WM_KEYUP``, ...).
+            lparam: Pointer to a :class:`KBDLLHOOKSTRUCT`.
+
+        Returns:
+            ``1`` to swallow the event, otherwise the next hook's result.
+        """
         if code == 0:
             vk = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents.vkCode
             if vk in MEDIA_KEYS:
@@ -235,9 +394,11 @@ class MediaKeyHook:
                     return 1
         return user32.CallNextHookEx(None, code, wparam, lparam)
 
-    def _run(self):
-        hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc,
-                                        kernel32.GetModuleHandleW(None), 0)
+    def _run(self) -> None:
+        """Thread entry point: install the hook, then pump messages forever."""
+        hook = user32.SetWindowsHookExW(
+            WH_KEYBOARD_LL, self._proc, kernel32.GetModuleHandleW(None), 0
+        )
         if not hook:
             raise ctypes.WinError(ctypes.get_last_error())
         msg = wintypes.MSG()
@@ -248,7 +409,9 @@ class MediaKeyHook:
 
 # ---------------------------------------------------------------- tray
 
+
 def make_icon(active: bool) -> Image.Image:
+    """Draw the tray icon: a play triangle, green when routing is active, else gray."""
     img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     d.ellipse((2, 2, 62, 62), fill=(46, 160, 67) if active else (110, 110, 110))
@@ -257,24 +420,44 @@ def make_icon(active: bool) -> Image.Image:
 
 
 class App:
-    def __init__(self):
-        self.cfg = load_config()
-        self.icon = pystray.Icon(APP_NAME, make_icon(False), APP_NAME, pystray.Menu(self._menu_items))
+    """Wires together config, the media-session cache, the key hook and the tray."""
+
+    def __init__(self) -> None:
+        """Load config, start the media and hook threads, and build the tray icon."""
+        self.cfg: Config = load_config()
+        self.icon = pystray.Icon(
+            APP_NAME, make_icon(False), APP_NAME, pystray.Menu(self._menu_items)
+        )
         self.media = Media(on_change=self._refresh_ui)
-        self.hook = MediaKeyHook(should_capture=lambda vk: self.media.has(self.cfg.get("target")),
-                                 on_key=lambda vk: self.media.send(self.cfg["target"], vk))
+        self.hook = MediaKeyHook(
+            should_capture=lambda vk: self.media.has(self.target),
+            on_key=self._on_key,
+        )
         self._refresh_ui()
 
+    def _on_key(self, vk: int) -> None:
+        """Forward a swallowed media key to the pinned app (called on the hook thread)."""
+        target = self.target  # re-read: it may have been unpinned since should_capture
+        if target is not None:
+            self.media.send(target, vk)
+
     @property
-    def target(self):
+    def target(self) -> str | None:
+        """AppUserModelID of the pinned app, or ``None`` for Windows' default."""
         return self.cfg.get("target")
 
-    def _set_target(self, aumid):
+    def _set_target(self, aumid: str | None) -> None:
+        """Pin media keys to ``aumid`` (``None`` to unpin), save, and update the UI."""
         self.cfg["target"] = aumid
         save_config(self.cfg)
         self._refresh_ui()
 
-    def _refresh_ui(self):
+    def _refresh_ui(self) -> None:
+        """Update the tray icon color, tooltip, and menu to match current state.
+
+        May run before :attr:`media` exists (``Media`` fires ``on_change``
+        during its own construction), hence the ``hasattr`` guard.
+        """
         t = self.target
         active = self.media.has(t) if hasattr(self, "media") else False
         if t is None:
@@ -284,14 +467,24 @@ class App:
         else:
             tip = f"Media keys -> {pretty_name(t)} (not running; using Windows default)"
         self.icon.icon = make_icon(active)
-        self.icon.title = tip[:127]
+        self.icon.title = tip[:127]  # Windows tooltip limit
         self.icon.update_menu()
 
-    def _menu_items(self):
-        items = [pystray.MenuItem("Windows default (no override)",
-                                  lambda: self._set_target(None),
-                                  checked=lambda _: self.target is None, radio=True),
-                 pystray.Menu.SEPARATOR]
+    def _menu_items(self) -> list[pystray.MenuItem]:
+        """Build the tray menu. pystray calls this each time the menu is rebuilt.
+
+        Lists every app with a media session (plus the pinned app if it's not
+        running) as radio items, followed by autostart and quit.
+        """
+        items: list[pystray.MenuItem] = [
+            pystray.MenuItem(
+                "Windows default (no override)",
+                lambda: self._set_target(None),
+                checked=lambda _: self.target is None,
+                radio=True,
+            ),
+            pystray.Menu.SEPARATOR,
+        ]
         apps = list(self.media.sessions) if hasattr(self, "media") else []
         if self.target and self.target not in apps:
             apps.append(self.target)
@@ -305,26 +498,48 @@ class App:
                 label += f"  —  {self.media.titles[aumid]}"
             if len(label) > 70:
                 label = label[:69] + "…"
-            items.append(pystray.MenuItem(label, (lambda a: lambda: self._set_target(a))(aumid),
-                                          checked=(lambda a: lambda _: self.target == a)(aumid),
-                                          radio=True))
-        items += [pystray.Menu.SEPARATOR,
-                  pystray.MenuItem("Start with Windows", lambda: set_autostart(not autostart_enabled()),
-                                   checked=lambda _: autostart_enabled()),
-                  pystray.MenuItem("Quit", lambda: self.icon.stop())]
+            # The outer lambdas bind aumid now; a bare closure would see the loop's last value.
+            items.append(
+                pystray.MenuItem(
+                    label,
+                    (lambda a: lambda: self._set_target(a))(aumid),
+                    checked=(lambda a: lambda _: self.target == a)(aumid),
+                    radio=True,
+                )
+            )
+        items += [
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "Start with Windows",
+                lambda: set_autostart(not autostart_enabled()),
+                checked=lambda _: autostart_enabled(),
+            ),
+            pystray.MenuItem("Quit", lambda: self.icon.stop()),
+        ]
         return items
 
-    def run(self):
+    def run(self) -> None:
+        """Show the tray icon and block until Quit is chosen."""
         self.icon.run()
 
 
+_instance_mutex: int | None = None  # held for the process lifetime
+
+
 def single_instance() -> bool:
-    kernel32.CreateMutexW.restype = wintypes.HANDLE
-    single_instance.handle = kernel32.CreateMutexW(None, False, f"Local\\{APP_NAME}")
+    """Claim a per-session named mutex.
+
+    Returns:
+        ``True`` if this is the only running instance, ``False`` if another
+        instance already holds the mutex.
+    """
+    global _instance_mutex
+    _instance_mutex = kernel32.CreateMutexW(None, False, f"Local\\{APP_NAME}")
     return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
 
 
-def main():
+def main() -> None:
+    """Entry point: enforce a single instance, run the app, log crashes to disk."""
     if not single_instance():
         return
     try:
