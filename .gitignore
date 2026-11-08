@@ -6,6 +6,8 @@ build/
 # Python
 __pycache__/
 *.pyc
+.pytest_cache/
+.mypy_cache/
 
-# Local settings from running the script directly (the installed app uses %APPDATA%\MediaFocus)
+# Leftover settings file from early versions (settings now live in %APPDATA%\MediaFocus)
 config.json

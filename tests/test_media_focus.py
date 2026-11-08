@@ -1,0 +1,375 @@
+"""Unit tests for media_focus.
+
+These exercise the logic without real hardware: the keyboard hook callback is
+fed hand-built KBDLLHOOKSTRUCTs, and WinRT media sessions are replaced with
+fakes. Nothing here touches the real registry, config, or media sessions.
+"""
+
+import asyncio
+import ctypes
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import media_focus as mf
+
+PLAY_PAUSE, NEXT, PREV, STOP = (
+    mf.VK_MEDIA_PLAY_PAUSE,
+    mf.VK_MEDIA_NEXT_TRACK,
+    mf.VK_MEDIA_PREV_TRACK,
+    mf.VK_MEDIA_STOP,
+)
+VK_A = 0x41
+
+
+# ---------------------------------------------------------------- fakes
+
+
+class FakeSession:
+    """Stands in for a WinRT GlobalSystemMediaTransportControlsSession."""
+
+    def __init__(self, aumid, playing=False, artist="", title="", props=True):
+        self.source_app_user_model_id = aumid
+        self.playing = playing
+        self._props = SimpleNamespace(artist=artist, title=title) if props else None
+        self.calls: list[str] = []
+
+    def get_playback_info(self):
+        status = mf.Status.PLAYING if self.playing else mf.Status.PAUSED
+        return SimpleNamespace(playback_status=status)
+
+    async def try_get_media_properties_async(self):
+        return self._props
+
+    async def try_toggle_play_pause_async(self):
+        self.calls.append("toggle")
+
+    async def try_skip_next_async(self):
+        self.calls.append("next")
+
+    async def try_skip_previous_async(self):
+        self.calls.append("previous")
+
+    async def try_stop_async(self):
+        self.calls.append("stop")
+
+
+def make_media(sessions, on_change=lambda: None):
+    """Build a Media without starting its thread or calling WinRT."""
+    m = mf.Media.__new__(mf.Media)
+    m.on_change = on_change
+    m.manager = SimpleNamespace(get_sessions=lambda: sessions)
+    m.sessions, m.titles = {}, {}
+    return m
+
+
+def make_hook(should_capture=lambda vk: True):
+    """Build a MediaKeyHook without installing a real system hook."""
+    h = mf.MediaKeyHook.__new__(mf.MediaKeyHook)
+    h.should_capture = should_capture
+    h.received = []
+    h.on_key = h.received.append
+    h._swallowed = set()
+    return h
+
+
+def key_event(hook, vk, msg):
+    """Send one key event through the hook callback; return its result."""
+    event = mf.KBDLLHOOKSTRUCT(vkCode=vk)
+    return hook._callback(0, msg, ctypes.addressof(event))
+
+
+# ---------------------------------------------------------------- pretty_name
+
+
+@pytest.mark.parametrize(
+    "aumid, expected",
+    [
+        ("308046B0AF4A39CB", "Firefox"),
+        ("Spotify.exe", "Spotify"),
+        ("vlc.exe", "vlc"),
+        ("VLC.EXE", "VLC"),
+        ("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic", "Media Player"),
+        ("MicrosoftCorporationII.WindowsSubsystemForAndroid_8wekyb3d8bbwe!App", "Android apps"),
+        ("Contoso.Player_abc123!Contoso.Player", "Player"),
+        ("SomeVendor.App_abc123", "SomeVendor.App"),
+    ],
+)
+def test_pretty_name(aumid, expected):
+    assert mf.pretty_name(aumid) == expected
+
+
+# ---------------------------------------------------------------- config
+
+
+@pytest.fixture
+def config_dir(tmp_path, monkeypatch):
+    """Point the config at a temp directory."""
+    d = tmp_path / "MediaFocus"
+    monkeypatch.setattr(mf, "DATA_DIR", d)
+    monkeypatch.setattr(mf, "CONFIG_PATH", d / "config.json")
+    return d
+
+
+def test_load_config_defaults_when_missing(config_dir):
+    assert mf.load_config() == {"target": None}
+
+
+def test_load_config_defaults_when_corrupt(config_dir):
+    config_dir.mkdir()
+    (config_dir / "config.json").write_text("{not json", encoding="utf-8")
+    assert mf.load_config() == {"target": None}
+
+
+def test_config_round_trip_creates_directory(config_dir):
+    mf.save_config({"target": "Spotify.exe"})
+    assert (config_dir / "config.json").exists()
+    assert mf.load_config() == {"target": "Spotify.exe"}
+
+
+# ---------------------------------------------------------------- autostart_command
+
+
+def test_autostart_command_frozen(monkeypatch, tmp_path):
+    exe = tmp_path / "MediaFocus.exe"
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(exe))
+    assert mf.autostart_command() == f'"{exe.resolve()}"'
+
+
+def test_autostart_command_script_prefers_pythonw(monkeypatch, tmp_path):
+    (tmp_path / "python.exe").touch()
+    (tmp_path / "pythonw.exe").touch()
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python.exe"))
+    cmd = mf.autostart_command()
+    assert cmd.startswith(f'"{tmp_path / "pythonw.exe"}"')
+    assert cmd.endswith(f'"{Path(mf.__file__).resolve()}"')
+
+
+def test_autostart_command_script_falls_back_to_python(monkeypatch, tmp_path):
+    (tmp_path / "python.exe").touch()
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "python.exe"))
+    assert mf.autostart_command().startswith(f'"{tmp_path / "python.exe"}"')
+
+
+# ---------------------------------------------------------------- keyboard hook
+
+
+def test_hook_swallows_captured_media_key_down_and_up():
+    h = make_hook()
+    assert key_event(h, PLAY_PAUSE, mf.WM_KEYDOWN) == 1
+    assert h.received == [PLAY_PAUSE]
+    assert key_event(h, PLAY_PAUSE, mf.WM_KEYUP) == 1
+    assert h.received == [PLAY_PAUSE]  # key-up is swallowed but not forwarded
+    assert h._swallowed == set()
+
+
+def test_hook_passes_media_key_when_not_capturing():
+    h = make_hook(should_capture=lambda vk: False)
+    assert key_event(h, NEXT, mf.WM_KEYDOWN) != 1
+    assert key_event(h, NEXT, mf.WM_KEYUP) != 1
+    assert h.received == []
+
+
+def test_hook_ignores_non_media_keys():
+    asked = []
+    h = make_hook(should_capture=lambda vk: asked.append(vk) or True)
+    assert key_event(h, VK_A, mf.WM_KEYDOWN) != 1
+    assert asked == [] and h.received == []
+
+
+def test_hook_passes_key_up_whose_key_down_it_did_not_swallow():
+    # e.g. the target closed while the key was held: the down passed, so the up must too.
+    h = make_hook()
+    assert key_event(h, STOP, mf.WM_KEYUP) != 1
+
+
+def test_hook_handles_syskey_messages():
+    h = make_hook()
+    assert key_event(h, PREV, mf.WM_SYSKEYDOWN) == 1
+    assert key_event(h, PREV, mf.WM_SYSKEYUP) == 1
+    assert h.received == [PREV]
+
+
+def test_hook_skips_non_action_codes():
+    h = make_hook()
+    event = mf.KBDLLHOOKSTRUCT(vkCode=PLAY_PAUSE)
+    assert h._callback(-1, mf.WM_KEYDOWN, ctypes.addressof(event)) != 1
+    assert h.received == []
+
+
+# ---------------------------------------------------------------- Media.refresh
+
+
+def test_refresh_groups_sessions_by_app():
+    a1, a2, b = FakeSession("a"), FakeSession("a"), FakeSession("b")
+    m = make_media([a1, a2, b])
+    asyncio.run(m.refresh())
+    assert m.sessions == {"a": [a1, a2], "b": [b]}
+    assert m.has("a") and m.has("b")
+    assert not m.has("c") and not m.has(None) and not m.has("")
+
+
+def test_refresh_title_prefers_playing_session():
+    m = make_media(
+        [
+            FakeSession("a", artist="Paused", title="Tab"),
+            FakeSession("a", playing=True, artist="Playing", title="Tab"),
+        ]
+    )
+    asyncio.run(m.refresh())
+    assert m.titles == {"a": "Playing - Tab"}
+
+
+def test_refresh_title_omits_missing_parts_and_none_properties():
+    m = make_media(
+        [
+            FakeSession("a", title="Only title"),
+            FakeSession("b", props=False),
+            FakeSession("c"),  # empty artist and title
+        ]
+    )
+    asyncio.run(m.refresh())
+    assert m.titles == {"a": "Only title"}
+    assert set(m.sessions) == {"a", "b", "c"}
+
+
+def test_refresh_calls_on_change_only_when_something_changed():
+    changes = []
+    sessions = [FakeSession("a", title="Song 1")]
+    m = make_media(sessions, on_change=lambda: changes.append(1))
+    asyncio.run(m.refresh())
+    asyncio.run(m.refresh())
+    assert len(changes) == 1  # second refresh saw the same state
+
+    sessions[0]._props.title = "Song 2"
+    asyncio.run(m.refresh())
+    assert len(changes) == 2
+
+    sessions.append(FakeSession("b"))
+    asyncio.run(m.refresh())
+    assert len(changes) == 3
+
+
+# ---------------------------------------------------------------- Media._send
+
+
+@pytest.mark.parametrize(
+    "vk, call",
+    [(PLAY_PAUSE, "toggle"), (NEXT, "next"), (PREV, "previous"), (STOP, "stop")],
+)
+def test_send_maps_each_key_to_its_action(vk, call):
+    s = FakeSession("a")
+    m = make_media([s])
+    asyncio.run(m.refresh())
+    asyncio.run(m._send("a", vk))
+    assert s.calls == [call]
+
+
+def test_send_targets_playing_session_when_app_has_several():
+    paused, playing = FakeSession("a"), FakeSession("a", playing=True)
+    m = make_media([paused, playing])
+    asyncio.run(m.refresh())
+    asyncio.run(m._send("a", PLAY_PAUSE))
+    assert paused.calls == [] and playing.calls == ["toggle"]
+
+
+def test_send_falls_back_to_first_session_when_none_playing():
+    first, second = FakeSession("a"), FakeSession("a")
+    m = make_media([first, second])
+    asyncio.run(m.refresh())
+    asyncio.run(m._send("a", PLAY_PAUSE))
+    assert first.calls == ["toggle"] and second.calls == []
+
+
+def test_send_to_unknown_app_does_nothing():
+    s = FakeSession("a")
+    m = make_media([s])
+    asyncio.run(m.refresh())
+    asyncio.run(m._send("missing", PLAY_PAUSE))
+    assert s.calls == []
+
+
+def test_send_survives_session_errors():
+    s = FakeSession("a")
+
+    async def boom():
+        raise OSError("session went away")
+
+    s.try_toggle_play_pause_async = boom
+    m = make_media([s])
+    asyncio.run(m.refresh())
+    asyncio.run(m._send("a", PLAY_PAUSE))  # must not raise
+
+
+# ---------------------------------------------------------------- App
+
+
+def make_app(target, sessions=None, titles=None):
+    """Build an App without the tray icon, threads, or hook."""
+    app = mf.App.__new__(mf.App)
+    app.cfg = {"target": target}
+    app.media = SimpleNamespace(
+        sessions=sessions or {},
+        titles=titles or {},
+        sent=[],
+    )
+    app.media.send = lambda aumid, vk: app.media.sent.append((aumid, vk))
+    return app
+
+
+def menu_labels(app):
+    return [str(i.text) for i in app._menu_items() if i is not mf.pystray.Menu.SEPARATOR]
+
+
+def test_menu_lists_running_apps_with_titles_and_missing_target():
+    app = make_app(
+        "Spotify.exe",
+        sessions={"chrome": [object()]},
+        titles={"chrome": "Artist - Song"},
+    )
+    assert menu_labels(app) == [
+        "Windows default (no override)",
+        "Chrome  —  Artist - Song",
+        "Spotify  (not running)",
+        "Start with Windows",
+        "Quit",
+    ]
+
+
+def test_menu_shows_placeholder_when_nothing_is_open():
+    labels = menu_labels(make_app(None))
+    assert "(no media apps open)" in labels
+
+
+def test_menu_truncates_long_labels():
+    app = make_app(None, sessions={"chrome": [object()]}, titles={"chrome": "x" * 200})
+    label = menu_labels(app)[1]
+    assert len(label) == 70 and label.endswith("…")
+
+
+def test_menu_radio_checks_follow_target():
+    app = make_app("chrome", sessions={"chrome": [object()], "Spotify.exe": [object()]})
+    items = [i for i in app._menu_items() if i is not mf.pystray.Menu.SEPARATOR]
+    checked = {str(i.text): i.checked for i in items[:3]}
+    assert checked == {
+        "Windows default (no override)": False,
+        "Chrome": True,
+        "Spotify": False,
+    }
+
+
+def test_on_key_forwards_to_target():
+    app = make_app("Spotify.exe")
+    app._on_key(PLAY_PAUSE)
+    assert app.media.sent == [("Spotify.exe", PLAY_PAUSE)]
+
+
+def test_on_key_does_nothing_when_unpinned():
+    app = make_app(None)
+    app._on_key(PLAY_PAUSE)
+    assert app.media.sent == []
