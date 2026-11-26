@@ -40,6 +40,8 @@ from winrt.windows.media.control import (
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 )
 
+__version__ = "1.0.0"  # semver; see CHANGELOG.md
+
 APP_NAME = "MediaFocus"
 DATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
 CONFIG_PATH = DATA_DIR / "config.json"
