@@ -10,6 +10,18 @@ To cut a release: bump `__version__` in `media_focus.py`, move the
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-11-26
+
+### Added
+- Audio switch: a global hotkey (default **Alt+Insert**) swaps the default
+  playback device between two chosen devices, even while a fullscreen game
+  has focus. Configurable from the tray's new "Audio switch" submenu (the two
+  devices, the hotkey, notifications) or by editing `config.json`.
+- Tray menu shows the version number.
+- New `config.json` keys: `audio_hotkey`, `audio_devices`, `audio_notify`.
+  Existing 1.0 config files are upgraded automatically, and a hand-edit typo
+  falls back to the defaults instead of crashing.
+
 ## [1.0.0] - 2026-11-08
 
 ### Added

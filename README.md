@@ -1,6 +1,6 @@
 # MediaFocus
 
-Pin your keyboard's media keys (Play/Pause, Next, Previous, Stop) to one specific app on Windows.
+Pin your keyboard's media keys (Play/Pause, Next, Previous, Stop) to one specific app on Windows, and swap your audio output between two devices with a hotkey.
 
 Windows sends media keys to whichever app it thinks is the "current" media session, and it often guesses wrong. With a browser tab, Spotify and an Android app all open, Play/Pause can land anywhere. MediaFocus lives in the system tray: pick an app and the media keys go to that app only. If the app you picked isn't open, the keys work the normal Windows way, so they never just stop working.
 
@@ -38,9 +38,41 @@ Right-click the tray icon (a play button):
 
 - **Windows default (no override)**: MediaFocus does nothing, and Windows picks which app gets the keys.
 - **One entry per app with media open**, showing what it's playing. Pick one to pin the media keys to it. If the app you pinned isn't open, it still appears, marked *(not running)*.
+- **Audio switch**: see below.
 - **Start with Windows**: turns starting at login on and off.
 
 The icon is **green** while it's sending keys to the pinned app. It's **gray** when it's on Windows default or the pinned app isn't open.
+
+### Audio switch
+
+Press **Alt+Insert** (by default) to flip the default playback device between two devices, for example headphones and speakers. It works while a fullscreen game has focus, so you don't have to dig out the taskbar's sound picker. It sets the default for all three Windows roles (console, multimedia and communications), so games, media and voice chat apps set to "Default" all follow.
+
+The **Audio switch** submenu has:
+
+- **Swap now**: does the same thing as the hotkey.
+- **Device 1 / Device 2**: pick the two devices from a list of the playback devices that are connected. The current default is marked *← current*.
+- **Hotkey**: choose from a few presets or turn it off. For any other combination, use **Edit config.json…**.
+- **Notify on swap**: shows a notification saying which device it switched to. Windows hides notifications while a fullscreen game is focused, so you may not see it in-game.
+- **Edit config.json… / Reload config.json**: opens the settings in Notepad. After you save, choose Reload.
+
+If one of the two devices isn't connected, the hotkey does nothing and the notification says which one is missing.
+
+Settings in `%APPDATA%\MediaFocus\config.json`:
+
+```json
+{
+  "target": "Spotify.exe",
+  "audio_hotkey": "alt+insert",
+  "audio_devices": [
+    {"name": "FiiO"},
+    {"name": "Speakers (High Definition Audio Device)"}
+  ],
+  "audio_notify": true
+}
+```
+
+- `audio_hotkey`: modifiers `ctrl`, `alt`, `shift` and `win`, plus one key: a letter, a digit, `f1` to `f24`, `insert`, `delete`, `home`, `end`, `pageup`, `pagedown`, the arrow keys, `num0` to `num9`, `pause`, `scrolllock`, `space`, or punctuation. Use `null` to turn the hotkey off. If another app has already taken the combination, the menu shows a warning.
+- `audio_devices`: each entry can have an `id` (the tray menu saves this) and/or a `name`. The match goes by `id` first, then by exact name, then by any device whose name contains `name`, so `"FiiO"` alone is enough. Windows' port-number prefix (the `3-` in `Speakers (3- FiiO Q series)`) is ignored, so a USB device still matches after you plug it into another port.
 
 ## How it works
 
@@ -56,6 +88,7 @@ The icon is **green** while it's sending keys to the pinned app. It's **gray** w
 
 - **Keyboard hook** (`MediaKeyHook`): a low-level keyboard hook (`WH_KEYBOARD_LL`) sees every key press before any app does. For media keys it checks whether to take the key. If it takes the key down, it also blocks the matching key up, so apps never see half a key press. Windows silently removes hooks that respond too slowly, so the hook does no real work itself: it checks a cached list and hands the key off.
 - **Media sessions** (`Media`): Windows' media controls API (`GlobalSystemMediaTransportControlsSessionManager`, the same one behind the media panel in the volume flyout) is used to list apps with media open and send them commands. It updates its list when Windows reports a change, and also re-checks every 3 seconds to pick up track changes. When one app has several sessions (such as browser tabs), keys go to the one that's playing.
+- **Audio switch** (`audio_switch.py`): `RegisterHotKey` on its own thread catches the hotkey. Windows' Core Audio API (`IMMDeviceEnumerator`) lists the devices, and `IPolicyConfig` sets the default. `IPolicyConfig` is undocumented, but it's what the Sound control panel itself uses, and it has been stable since Windows 7. It's called through ctypes, so there's no extra dependency. The device list is refreshed every 5 seconds for the menu.
 - **Tray** (`App`): uses pystray. The menu is rebuilt from the cached list every time it changes.
 
 It runs at login rather than as a Windows service. A service runs outside your desktop session, so it couldn't show a tray icon, catch your keys or see your media apps.
@@ -65,7 +98,7 @@ It runs at login rather than as a Windows service. A service runs outside your d
 | What | Where |
 |---|---|
 | Installed program | `C:\Program Files\MediaFocus\` |
-| Settings (the pinned app) | `%APPDATA%\MediaFocus\config.json` |
+| Settings (pinned app, audio switch) | `%APPDATA%\MediaFocus\config.json` |
 | Crash log | `%APPDATA%\MediaFocus\error.log` |
 | Start at login | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `MediaFocus` |
 
@@ -74,6 +107,7 @@ It runs at login rather than as a Windows service. A service runs outside your d
 - **Apps must hook into Windows' media controls.** Spotify, Chrome, Edge, Firefox, Media Player and most modern players do. Firefox only shows up while a tab is playing, or was paused recently.
 - **All Android apps count as one app.** Apps on Windows Subsystem for Android share a single media session, so they appear together as "Android apps". If an Android app doesn't show up, close and reopen it.
 - **Some keyboard software takes the keys first.** If your keyboard's own software (Logitech, Razer, etc.) handles media keys itself instead of passing them to Windows, MediaFocus never sees them.
+- **The audio switch relies on an undocumented Windows interface.** If a future Windows update breaks `IPolicyConfig`, the swap would fail (logged to `error.log`). Media-key pinning would keep working.
 - **Only one copy runs at a time.** Opening it again while it's running does nothing.
 
 ## Development
@@ -82,7 +116,7 @@ It runs at login rather than as a Windows service. A service runs outside your d
 python -m pip install -r requirements-dev.txt
 python media_focus.py                         # run from source (with a console, so you see errors)
 python -m pytest                              # unit tests
-python -m mypy --ignore-missing-imports media_focus.py
+python -m mypy --ignore-missing-imports media_focus.py audio_switch.py
 ```
 
-The tests don't need real hardware. They feed hand-built key events to the hook and use fake media sessions, and they never touch your real registry or settings. When run from source, MediaFocus uses the same `%APPDATA%\MediaFocus` settings as the installed copy. Running from source while the installed copy is running exits immediately, because only one copy can run. Quit the tray icon first.
+The tests don't need real hardware, and they never change your real audio device. They feed hand-built key events to the hook and use fake media sessions, and they never touch your real registry or settings. When run from source, MediaFocus uses the same `%APPDATA%\MediaFocus` settings as the installed copy. Running from source while the installed copy is running exits immediately, because only one copy can run. Quit the tray icon first.

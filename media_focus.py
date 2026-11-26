@@ -6,10 +6,15 @@ hook and sends them straight to the chosen app's Windows media session
 guess. If the pinned app has no media session open, the key passes through to
 Windows as usual.
 
+Also swaps the default audio output between two devices on a global hotkey;
+see :mod:`audio_switch`.
+
 Threads:
     main     -- pystray's tray icon and menu (Win32 message loop).
     hook     -- the low-level keyboard hook and its own message loop.
     asyncio  -- all WinRT media-session calls, owned by :class:`Media`.
+    hotkey   -- RegisterHotKey message loop for the audio-swap hotkey.
+    audio-*  -- device-list polling, and a short-lived worker per swap.
 
 Run with pythonw.exe (or the packaged MediaFocus.exe) to avoid a console window.
 """
@@ -18,6 +23,7 @@ import asyncio
 import ctypes
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -30,6 +36,7 @@ from typing import TypedDict
 
 import pystray
 from PIL import Image, ImageDraw
+import audio_switch as audio
 from winrt.windows.media.control import (
     GlobalSystemMediaTransportControlsSession as Session,
 )
@@ -40,7 +47,7 @@ from winrt.windows.media.control import (
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 )
 
-__version__ = "1.0.0"  # semver; see CHANGELOG.md
+__version__ = "1.1.0"  # semver; see CHANGELOG.md
 
 APP_NAME = "MediaFocus"
 DATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
@@ -104,9 +111,12 @@ def log_exception(context: str, exc_info: tuple | None = None) -> None:
             currently being handled.
     """
     exc_type, exc, tb = exc_info or sys.exc_info()
-    text = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {context}\n" + "".join(
-        traceback.format_exception(exc_type, exc, tb)
-    )
+    log_message(context + "\n" + "".join(traceback.format_exception(exc_type, exc, tb)).rstrip())
+
+
+def log_message(message: str) -> None:
+    """Append a timestamped line to :data:`LOG_PATH` (and stderr, if any)."""
+    text = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {message}\n"
     try:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         with open(LOG_PATH, "a", encoding="utf-8") as f:
@@ -120,19 +130,89 @@ def log_exception(context: str, exc_info: tuple | None = None) -> None:
 # ---------------------------------------------------------------- config
 
 
+class DeviceSpec(TypedDict, total=False):
+    """Which audio device an audio-switch slot means. See :func:`audio_switch.resolve`."""
+
+    id: str
+    """Exact endpoint id (what the tray menu saves)."""
+    name: str
+    """Device name, or part of one; used when ``id`` is missing or not found."""
+
+
 class Config(TypedDict):
     """Persisted settings, stored as JSON at :data:`CONFIG_PATH`."""
 
     target: str | None
     """AppUserModelID of the pinned app, or ``None`` for Windows' default routing."""
+    audio_hotkey: str | None
+    """Hotkey that swaps the audio output, e.g. ``"alt+insert"``; ``None`` disables it."""
+    audio_devices: list[DeviceSpec]
+    """The two playback devices the hotkey swaps between."""
+    audio_notify: bool
+    """Show a notification after each swap."""
+
+
+DEFAULT_CONFIG: Config = {
+    "target": None,
+    "audio_hotkey": "alt+insert",
+    "audio_devices": [
+        {"name": "FiiO"},
+        {"name": "Speakers (High Definition Audio Device)"},
+    ],
+    "audio_notify": True,
+}
+
+# Offered in the tray menu; any other hotkey can be typed into config.json.
+HOTKEY_PRESETS = (
+    "alt+insert",
+    "ctrl+alt+insert",
+    "alt+home",
+    "alt+end",
+    "alt+pageup",
+    "ctrl+alt+a",
+    "ctrl+shift+f12",
+)
 
 
 def load_config() -> Config:
-    """Read the saved config, or return defaults if it's missing or corrupt."""
+    """Read the saved config, filling in defaults for anything missing.
+
+    A missing or corrupt file gives the defaults. Keys of the wrong type are
+    replaced by their defaults too, so a hand-edit typo can't crash the app.
+    """
+    cfg: Config = json.loads(json.dumps(DEFAULT_CONFIG))  # deep copy
     try:
-        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"target": None}
+        return cfg
+    if not isinstance(saved, dict):
+        return cfg
+    if isinstance(saved.get("target"), str):
+        cfg["target"] = saved["target"]
+    if "audio_hotkey" in saved and (
+        saved["audio_hotkey"] is None or isinstance(saved["audio_hotkey"], str)
+    ):
+        cfg["audio_hotkey"] = saved["audio_hotkey"] or None
+    devices = saved.get("audio_devices")
+    if isinstance(devices, list):
+        specs = [_device_spec(d) for d in devices[:2]]
+        cfg["audio_devices"] = (specs + [DeviceSpec(), DeviceSpec()])[:2]
+    if isinstance(saved.get("audio_notify"), bool):
+        cfg["audio_notify"] = saved["audio_notify"]
+    return cfg
+
+
+def _device_spec(raw: object) -> DeviceSpec:
+    """Clean up one ``audio_devices`` entry: a plain string means a device name."""
+    if isinstance(raw, str):
+        return DeviceSpec(name=raw)
+    spec = DeviceSpec()
+    if isinstance(raw, dict):
+        if isinstance(raw.get("id"), str):
+            spec["id"] = raw["id"]
+        if isinstance(raw.get("name"), str):
+            spec["name"] = raw["name"]
+    return spec
 
 
 def save_config(cfg: Config) -> None:
@@ -466,6 +546,11 @@ class App:
     def __init__(self) -> None:
         """Load config, start the media and hook threads, and build the tray icon."""
         self.cfg: Config = load_config()
+        # Everything the menu builder reads must exist before anything can
+        # trigger a menu rebuild (the first media refresh does).
+        self.audio_devices: list[audio.Device] = []
+        self.audio_default: str | None = None
+        self.hotkey_error: str | None = None
         self.icon = pystray.Icon(
             APP_NAME, make_icon(False), APP_NAME, pystray.Menu(self._menu_items)
         )
@@ -477,7 +562,154 @@ class App:
             should_capture=lambda vk: self.media.has(self.target),
             on_key=self._on_key,
         )
+        # Audio output switching.
+        self.toggler = audio.AudioToggler(
+            get_pair=lambda: tuple(self.cfg["audio_devices"]),  # type: ignore[arg-type,return-value]
+            on_result=self._on_audio_result,
+        )
+        self._poll_audio_once()
+        self.hotkeys = audio.HotkeyThread(
+            get_hotkey=lambda: self.cfg["audio_hotkey"],
+            on_press=self.toggler.toggle_async,
+            on_status=self._on_hotkey_status,
+        )
+        threading.Thread(target=self._poll_audio, name="audio-poll", daemon=True).start()
         self._refresh_ui()
+
+    # ------------------------------------------------------------ audio switching
+
+    def _poll_audio_once(self) -> None:
+        """Re-read the playback device list and default; update the menu if they changed."""
+        try:
+            devices, default = audio.list_devices(), audio.get_default()
+        except OSError:
+            log_exception("Listing audio devices failed")
+            return
+        if devices != self.audio_devices or default != self.audio_default:
+            self.audio_devices, self.audio_default = devices, default
+            self.icon.update_menu()
+
+    def _poll_audio(self) -> None:
+        """Keep the device list fresh for the menu (devices come and go, e.g. USB DACs)."""
+        while True:
+            time.sleep(5)
+            self._poll_audio_once()
+
+    def _on_audio_result(self, message: str) -> None:
+        """After a swap attempt: refresh the menu's checkmarks and maybe notify."""
+        self._poll_audio_once()
+        if self.cfg["audio_notify"]:
+            try:
+                self.icon.notify(message, APP_NAME)
+            except Exception:
+                log_exception("Notification failed")
+
+    def _on_hotkey_status(self, error: str | None) -> None:
+        """Record whether the hotkey registered, and tell the user if it didn't."""
+        self.hotkey_error = error
+        if error:
+            log_message(f"Audio hotkey not registered: {error}")
+            try:
+                self.icon.notify(f"Audio hotkey not active. {error}", APP_NAME)
+            except Exception:
+                pass
+        self.icon.update_menu()
+
+    def _set_audio_device(self, slot: int, dev: audio.Device) -> None:
+        """Assign ``dev`` to audio-switch slot 0 or 1 and save."""
+        self.cfg["audio_devices"][slot] = DeviceSpec(id=dev.id, name=dev.name)
+        save_config(self.cfg)
+        self.icon.update_menu()
+
+    def _set_hotkey(self, hotkey: str | None) -> None:
+        """Change (or with ``None``, disable) the swap hotkey, save, and re-register it."""
+        self.cfg["audio_hotkey"] = hotkey
+        save_config(self.cfg)
+        self.hotkeys.reregister()
+
+    def _toggle_notify(self) -> None:
+        self.cfg["audio_notify"] = not self.cfg["audio_notify"]
+        save_config(self.cfg)
+
+    def _open_config(self) -> None:
+        """Open config.json in Notepad, saving the current settings first so it exists."""
+        save_config(self.cfg)
+        subprocess.Popen(["notepad.exe", str(CONFIG_PATH)])
+
+    def _reload_config(self) -> None:
+        """Re-read config.json after a hand edit and apply it."""
+        self.cfg = load_config()
+        self.hotkeys.reregister()
+        self._refresh_ui()
+
+    def _audio_menu(self) -> pystray.Menu:
+        """The "Audio switch" submenu: swap now, the two devices, hotkey, options."""
+        hk = self.cfg["audio_hotkey"]
+        hk_label = audio.format_hotkey(hk) if hk else "no hotkey"
+        items: list[pystray.MenuItem] = [
+            pystray.MenuItem(f"Swap now  ({hk_label})", lambda: self.toggler.toggle_async()),
+        ]
+        if self.hotkey_error:
+            items.append(pystray.MenuItem(f"⚠ Hotkey not active: {self.hotkey_error}", None, enabled=False))
+        items.append(pystray.Menu.SEPARATOR)
+        for slot in (0, 1):
+            items.append(self._device_slot_menu(slot))
+        presets = list(HOTKEY_PRESETS)
+        if hk and hk not in presets:
+            presets.append(hk)
+        hotkey_items = [
+            pystray.MenuItem(
+                audio.format_hotkey(p),
+                (lambda p: lambda: self._set_hotkey(p))(p),
+                checked=(lambda p: lambda _: self.cfg["audio_hotkey"] == p)(p),
+                radio=True,
+            )
+            for p in presets
+        ] + [
+            pystray.MenuItem(
+                "Disabled",
+                lambda: self._set_hotkey(None),
+                checked=lambda _: not self.cfg["audio_hotkey"],
+                radio=True,
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Other: edit config.json…", lambda: self._open_config()),
+        ]
+        items += [
+            pystray.MenuItem(f"Hotkey: {hk_label}", pystray.Menu(*hotkey_items)),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "Notify on swap",
+                lambda: self._toggle_notify(),
+                checked=lambda _: self.cfg["audio_notify"],
+            ),
+            pystray.MenuItem("Edit config.json…", lambda: self._open_config()),
+            pystray.MenuItem("Reload config.json", lambda: self._reload_config()),
+        ]
+        return pystray.Menu(*items)
+
+    def _device_slot_menu(self, slot: int) -> pystray.MenuItem:
+        """Submenu choosing which playback device fills swap slot ``slot``."""
+        spec = self.cfg["audio_devices"][slot]
+        chosen = audio.resolve(spec, self.audio_devices)  # type: ignore[arg-type]
+        if chosen:
+            title = chosen.name
+        elif spec.get("name") or spec.get("id"):
+            title = f"{spec.get('name') or spec.get('id')}  (not connected)"
+        else:
+            title = "(not set)"
+        if chosen and chosen.id == self.audio_default:
+            title += "  ← current"
+        entries = [
+            pystray.MenuItem(
+                d.name + ("  ← current" if d.id == self.audio_default else ""),
+                (lambda d: lambda: self._set_audio_device(slot, d))(d),
+                checked=(lambda d: lambda _: chosen is not None and chosen.id == d.id)(d),
+                radio=True,
+            )
+            for d in self.audio_devices
+        ] or [pystray.MenuItem("(no playback devices)", None, enabled=False)]
+        return pystray.MenuItem(f"Device {slot + 1}: {title}", pystray.Menu(*entries))
 
     def _on_key(self, vk: int) -> None:
         """Forward a swallowed media key to the pinned app (called on the hook thread)."""
@@ -549,12 +781,15 @@ class App:
             )
         items += [
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Audio switch", self._audio_menu()),
+            pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 "Start with Windows",
                 lambda: set_autostart(not autostart_enabled()),
                 checked=lambda _: autostart_enabled(),
             ),
             pystray.MenuItem("Quit", lambda: self.icon.stop()),
+            pystray.MenuItem(f"{APP_NAME} {__version__}", None, enabled=False),
         ]
         return items
 

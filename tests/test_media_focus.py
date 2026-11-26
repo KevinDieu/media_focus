@@ -6,6 +6,7 @@ fakes. Nothing here touches the real registry, config, or media sessions.
 """
 
 import asyncio
+import copy
 import ctypes
 import sys
 from pathlib import Path
@@ -115,19 +116,56 @@ def config_dir(tmp_path, monkeypatch):
 
 
 def test_load_config_defaults_when_missing(config_dir):
-    assert mf.load_config() == {"target": None}
+    assert mf.load_config() == mf.DEFAULT_CONFIG
 
 
 def test_load_config_defaults_when_corrupt(config_dir):
     config_dir.mkdir()
     (config_dir / "config.json").write_text("{not json", encoding="utf-8")
-    assert mf.load_config() == {"target": None}
+    assert mf.load_config() == mf.DEFAULT_CONFIG
+
+
+def test_load_config_does_not_share_default_lists(config_dir):
+    mf.load_config()["audio_devices"][0]["name"] = "changed"
+    assert mf.DEFAULT_CONFIG["audio_devices"][0]["name"] == "FiiO"
 
 
 def test_config_round_trip_creates_directory(config_dir):
-    mf.save_config({"target": "Spotify.exe"})
+    cfg = mf.load_config()
+    cfg["target"] = "Spotify.exe"
+    cfg["audio_devices"][1] = {"id": "{x}", "name": "Speakers"}
+    mf.save_config(cfg)
     assert (config_dir / "config.json").exists()
-    assert mf.load_config() == {"target": "Spotify.exe"}
+    assert mf.load_config() == cfg
+
+
+def test_load_config_upgrades_v1_file(config_dir):
+    """A 1.0 config ({"target": ...} only) keeps its target and gains audio defaults."""
+    mf.save_config({"target": "Plex.exe"})
+    cfg = mf.load_config()
+    assert cfg["target"] == "Plex.exe"
+    assert cfg["audio_hotkey"] == "alt+insert"
+    assert cfg["audio_devices"] == mf.DEFAULT_CONFIG["audio_devices"]
+
+
+def test_load_config_tolerates_hand_edits(config_dir):
+    config_dir.mkdir()
+    (config_dir / "config.json").write_text(
+        '{"audio_hotkey": null, "audio_devices": ["FiiO", {"name": 5, "id": "{a}"}, "extra"],'
+        ' "audio_notify": "yes", "target": 3}',
+        encoding="utf-8",
+    )
+    cfg = mf.load_config()
+    assert cfg["audio_hotkey"] is None
+    assert cfg["audio_devices"] == [{"name": "FiiO"}, {"id": "{a}"}]
+    assert cfg["audio_notify"] is True  # wrong type -> default
+    assert cfg["target"] is None
+
+
+def test_load_config_pads_short_device_list(config_dir):
+    config_dir.mkdir()
+    (config_dir / "config.json").write_text('{"audio_devices": ["FiiO"]}', encoding="utf-8")
+    assert mf.load_config()["audio_devices"] == [{"name": "FiiO"}, {}]
 
 
 # ---------------------------------------------------------------- autostart_command
@@ -324,7 +362,9 @@ def test_send_survives_session_errors():
 def make_app(target, sessions=None, titles=None):
     """Build an App without the tray icon, threads, or hook."""
     app = mf.App.__new__(mf.App)
-    app.cfg = {"target": target}
+    app.cfg = copy.deepcopy(mf.DEFAULT_CONFIG)
+    app.cfg["target"] = target
+    app.audio_devices, app.audio_default, app.hotkey_error = [], None, None
     app.media = SimpleNamespace(
         sessions=sessions or {},
         titles=titles or {},
@@ -358,6 +398,10 @@ def test_app_init_with_pinned_target_survives_first_refresh(config_dir, monkeypa
     monkeypatch.setattr(mf, "Media", StartingMedia)
     monkeypatch.setattr(mf, "MediaKeyHook", lambda **kw: None)
     monkeypatch.setattr(mf.pystray, "Icon", FakeIcon)
+    monkeypatch.setattr(mf.audio, "HotkeyThread", lambda **kw: None)
+    monkeypatch.setattr(mf.audio, "list_devices", lambda: [])
+    monkeypatch.setattr(mf.audio, "get_default", lambda: None)
+    monkeypatch.setattr(mf.App, "_poll_audio", lambda self: None)
 
     app = mf.App()
     assert app.media.has("Spotify.exe")
@@ -379,8 +423,10 @@ def test_menu_lists_running_apps_with_titles_and_missing_target():
         "Windows default (no override)",
         "Chrome  —  Artist - Song",
         "Spotify  (not running)",
+        "Audio switch",
         "Start with Windows",
         "Quit",
+        f"MediaFocus {mf.__version__}",
     ]
 
 
@@ -416,3 +462,43 @@ def test_on_key_does_nothing_when_unpinned():
     app = make_app(None)
     app._on_key(PLAY_PAUSE)
     assert app.media.sent == []
+
+
+def visible(menu):
+    return [i for i in menu.items if i is not mf.pystray.Menu.SEPARATOR]
+
+
+def test_audio_menu_shows_devices_hotkey_and_current():
+    app = make_app(None)
+    fiio = mf.audio.Device("{f}", "Speakers (3- FiiO Q series)")
+    spk = mf.audio.Device("{s}", "Speakers (High Definition Audio Device)")
+    app.audio_devices, app.audio_default = [fiio, spk], "{f}"
+    labels = [str(i.text) for i in visible(app._audio_menu())]
+    assert labels[0] == "Swap now  (Alt+Insert)"
+    assert "Device 1: Speakers (3- FiiO Q series)  ← current" in labels
+    assert "Device 2: Speakers (High Definition Audio Device)" in labels
+    assert "Hotkey: Alt+Insert" in labels
+
+
+def test_audio_menu_marks_missing_device_and_hotkey_error():
+    app = make_app(None)
+    app.hotkey_error = "Alt+Insert: already used by another app"
+    labels = [str(i.text) for i in visible(app._audio_menu())]
+    assert "⚠ Hotkey not active: Alt+Insert: already used by another app" in labels
+    assert "Device 1: FiiO  (not connected)" in labels
+
+
+def test_set_audio_device_saves_id_and_name(config_dir):
+    app = make_app(None)
+    app.icon = SimpleNamespace(update_menu=lambda: None)
+    app._set_audio_device(1, mf.audio.Device("{s}", "Speakers"))
+    assert mf.load_config()["audio_devices"][1] == {"id": "{s}", "name": "Speakers"}
+
+
+def test_hotkey_submenu_includes_custom_hotkey():
+    app = make_app(None)
+    app.cfg["audio_hotkey"] = "ctrl+shift+f9"
+    hotkey_item = next(i for i in visible(app._audio_menu()) if str(i.text).startswith("Hotkey:"))
+    items = visible(hotkey_item.submenu)
+    assert "Ctrl+Shift+F9" in [str(i.text) for i in items]
+    assert [str(i.text) for i in items if i.checked] == ["Ctrl+Shift+F9"]
