@@ -10,6 +10,16 @@ To cut a release: bump `__version__` in `media_focus.py`, move the
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-26
+
+### Changed
+- Settings are now YAML: `%APPDATA%\MediaFocus\config.yaml`, with a comment
+  header explaining each key. An existing `config.json` is converted on first
+  start and kept as `config.json.bak`.
+- `audio_hotkey: off` (or `no`) disables the hotkey, like `null`.
+- Invalid YAML is logged to `error.log` (the app falls back to defaults).
+- New dependency: PyYAML.
+
 ## [1.1.0] - 2026-11-26
 
 ### Added

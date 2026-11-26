@@ -51,27 +51,26 @@ The **Audio switch** submenu has:
 
 - **Swap now**: does the same thing as the hotkey.
 - **Device 1 / Device 2**: pick the two devices from a list of the playback devices that are connected. The current default is marked *← current*.
-- **Hotkey**: choose from a few presets or turn it off. For any other combination, use **Edit config.json…**.
+- **Hotkey**: choose from a few presets or turn it off. For any other combination, use **Edit config.yaml…**.
 - **Notify on swap**: shows a notification saying which device it switched to. Windows hides notifications while a fullscreen game is focused, so you may not see it in-game.
-- **Edit config.json… / Reload config.json**: opens the settings in Notepad. After you save, choose Reload.
+- **Edit config.yaml… / Reload config.yaml**: opens the settings in Notepad. After you save, choose Reload.
 
 If one of the two devices isn't connected, the hotkey does nothing and the notification says which one is missing.
 
-Settings in `%APPDATA%\MediaFocus\config.json`:
+Settings are in `%APPDATA%\MediaFocus\config.yaml`. The file starts with a comment block that explains each setting:
 
-```json
-{
-  "target": "Spotify.exe",
-  "audio_hotkey": "alt+insert",
-  "audio_devices": [
-    {"name": "FiiO"},
-    {"name": "Speakers (High Definition Audio Device)"}
-  ],
-  "audio_notify": true
-}
+```yaml
+target: Spotify.exe
+audio_hotkey: alt+insert
+audio_devices:
+- name: FiiO
+- name: Speakers (High Definition Audio Device)
+audio_notify: true
 ```
 
-- `audio_hotkey`: modifiers `ctrl`, `alt`, `shift` and `win`, plus one key: a letter, a digit, `f1` to `f24`, `insert`, `delete`, `home`, `end`, `pageup`, `pagedown`, the arrow keys, `num0` to `num9`, `pause`, `scrolllock`, `space`, or punctuation. Use `null` to turn the hotkey off. If another app has already taken the combination, the menu shows a warning.
+Saving from the tray menu rewrites the file, so comments you add yourself aren't kept. Versions before 1.2.0 used `config.json`. On first start it's converted to `config.yaml` automatically, and the old file is kept as `config.json.bak`.
+
+- `audio_hotkey`: modifiers `ctrl`, `alt`, `shift` and `win`, plus one key: a letter, a digit, `f1` to `f24`, `insert`, `delete`, `home`, `end`, `pageup`, `pagedown`, the arrow keys, `num0` to `num9`, `pause`, `scrolllock`, `space`, or punctuation. Use `null` or `off` to turn the hotkey off. If another app has already taken the combination, the menu shows a warning.
 - `audio_devices`: each entry can have an `id` (the tray menu saves this) and/or a `name`. The match goes by `id` first, then by exact name, then by any device whose name contains `name`, so `"FiiO"` alone is enough. Windows' port-number prefix (the `3-` in `Speakers (3- FiiO Q series)`) is ignored, so a USB device still matches after you plug it into another port.
 
 ## How it works
@@ -83,7 +82,7 @@ Settings in `%APPDATA%\MediaFocus\config.json`:
                   |      thread to send it                        v
                   | no:  pass the key on to Windows        Windows media controls --> app
                   v
-             tray menu (main thread) <--> config.json + Run registry key
+             tray menu (main thread) <--> config.yaml + Run registry key
 ```
 
 - **Keyboard hook** (`MediaKeyHook`): a low-level keyboard hook (`WH_KEYBOARD_LL`) sees every key press before any app does. For media keys it checks whether to take the key. If it takes the key down, it also blocks the matching key up, so apps never see half a key press. Windows silently removes hooks that respond too slowly, so the hook does no real work itself: it checks a cached list and hands the key off.
@@ -98,7 +97,7 @@ It runs at login rather than as a Windows service. A service runs outside your d
 | What | Where |
 |---|---|
 | Installed program | `C:\Program Files\MediaFocus\` |
-| Settings (pinned app, audio switch) | `%APPDATA%\MediaFocus\config.json` |
+| Settings (pinned app, audio switch) | `%APPDATA%\MediaFocus\config.yaml` |
 | Crash log | `%APPDATA%\MediaFocus\error.log` |
 | Start at login | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `MediaFocus` |
 

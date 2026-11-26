@@ -20,6 +20,7 @@ Run with pythonw.exe (or the packaged MediaFocus.exe) to avoid a console window.
 """
 
 import asyncio
+import copy
 import ctypes
 import json
 import os
@@ -35,6 +36,7 @@ from pathlib import Path
 from typing import TypedDict
 
 import pystray
+import yaml
 from PIL import Image, ImageDraw
 import audio_switch as audio
 from winrt.windows.media.control import (
@@ -47,11 +49,13 @@ from winrt.windows.media.control import (
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 )
 
-__version__ = "1.1.0"  # semver; see CHANGELOG.md
+__version__ = "1.2.0"  # semver; see CHANGELOG.md
 
 APP_NAME = "MediaFocus"
 DATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
-CONFIG_PATH = DATA_DIR / "config.json"
+CONFIG_PATH = DATA_DIR / "config.yaml"
+LEGACY_CONFIG_PATH = DATA_DIR / "config.json"
+"""Config file used before 1.2.0; migrated to :data:`CONFIG_PATH` on first load."""
 LOG_PATH = DATA_DIR / "error.log"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -140,7 +144,7 @@ class DeviceSpec(TypedDict, total=False):
 
 
 class Config(TypedDict):
-    """Persisted settings, stored as JSON at :data:`CONFIG_PATH`."""
+    """Persisted settings, stored as YAML at :data:`CONFIG_PATH`."""
 
     target: str | None
     """AppUserModelID of the pinned app, or ``None`` for Windows' default routing."""
@@ -162,7 +166,7 @@ DEFAULT_CONFIG: Config = {
     "audio_notify": True,
 }
 
-# Offered in the tray menu; any other hotkey can be typed into config.json.
+# Offered in the tray menu; any other hotkey can be typed into config.yaml.
 HOTKEY_PRESETS = (
     "alt+insert",
     "ctrl+alt+insert",
@@ -174,25 +178,70 @@ HOTKEY_PRESETS = (
 )
 
 
+CONFIG_HEADER = """\
+# MediaFocus settings. Edit, save, then choose "Reload config.yaml" in the tray menu.
+#
+# target:        app the media keys are pinned to (pick it from the tray menu),
+#                or null for Windows' default routing.
+# audio_hotkey:  swaps the audio output, e.g. alt+insert, ctrl+alt+f12, win+shift+a.
+#                Modifiers: ctrl alt shift win. Keys: a-z 0-9 f1-f24 insert delete
+#                home end pageup pagedown up down left right num0-num9 pause
+#                scrolllock space, punctuation. null (or off) disables it.
+# audio_devices: the two playback devices to swap between. Each has an id (the tray
+#                menu fills it in) and/or a name; a partial name like "FiiO" is enough.
+# audio_notify:  show a notification after each swap (true/false).
+
+"""
+
+
 def load_config() -> Config:
     """Read the saved config, filling in defaults for anything missing.
 
     A missing or corrupt file gives the defaults. Keys of the wrong type are
     replaced by their defaults too, so a hand-edit typo can't crash the app.
+    A pre-1.2 ``config.json`` is converted to ``config.yaml`` (and renamed to
+    ``config.json.bak``) the first time it's found.
     """
-    cfg: Config = json.loads(json.dumps(DEFAULT_CONFIG))  # deep copy
+    if not CONFIG_PATH.exists() and LEGACY_CONFIG_PATH.exists():
+        return _migrate_legacy_config()
     try:
-        saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        saved = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
+    except OSError:
+        saved = None
+    except yaml.YAMLError:
+        log_exception(f"{CONFIG_PATH} isn't valid YAML; using defaults")
+        saved = None
+    return _merge_config(saved)
+
+
+def _migrate_legacy_config() -> Config:
+    """Convert ``config.json`` to ``config.yaml``, keeping the old file as ``.bak``."""
+    try:
+        saved = json.loads(LEGACY_CONFIG_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return cfg
+        saved = None
+    cfg = _merge_config(saved)
+    try:
+        save_config(cfg)
+        LEGACY_CONFIG_PATH.replace(LEGACY_CONFIG_PATH.with_name("config.json.bak"))
+    except OSError:
+        log_exception("Migrating config.json to config.yaml failed")
+    return cfg
+
+
+def _merge_config(saved: object) -> Config:
+    """Overlay the valid keys of a parsed config file onto the defaults."""
+    cfg: Config = copy.deepcopy(DEFAULT_CONFIG)
     if not isinstance(saved, dict):
         return cfg
     if isinstance(saved.get("target"), str):
         cfg["target"] = saved["target"]
-    if "audio_hotkey" in saved and (
-        saved["audio_hotkey"] is None or isinstance(saved["audio_hotkey"], str)
-    ):
-        cfg["audio_hotkey"] = saved["audio_hotkey"] or None
+    if "audio_hotkey" in saved:
+        hk = saved["audio_hotkey"]
+        if hk is None or hk is False:  # YAML reads a bare `off` / `no` as False
+            cfg["audio_hotkey"] = None
+        elif isinstance(hk, str):
+            cfg["audio_hotkey"] = hk.strip() or None
     devices = saved.get("audio_devices")
     if isinstance(devices, list):
         specs = [_device_spec(d) for d in devices[:2]]
@@ -216,9 +265,10 @@ def _device_spec(raw: object) -> DeviceSpec:
 
 
 def save_config(cfg: Config) -> None:
-    """Write the config to disk, creating the data directory if needed."""
+    """Write the config to disk as commented YAML, creating the data directory if needed."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    body = yaml.safe_dump(dict(cfg), sort_keys=False, allow_unicode=True, width=1000)
+    CONFIG_PATH.write_text(CONFIG_HEADER + body, encoding="utf-8")
 
 
 # ---------------------------------------------------------------- autostart
@@ -632,12 +682,12 @@ class App:
         save_config(self.cfg)
 
     def _open_config(self) -> None:
-        """Open config.json in Notepad, saving the current settings first so it exists."""
+        """Open config.yaml in Notepad, saving the current settings first so it exists."""
         save_config(self.cfg)
         subprocess.Popen(["notepad.exe", str(CONFIG_PATH)])
 
     def _reload_config(self) -> None:
-        """Re-read config.json after a hand edit and apply it."""
+        """Re-read config.yaml after a hand edit and apply it."""
         self.cfg = load_config()
         self.hotkeys.reregister()
         self._refresh_ui()
@@ -673,7 +723,7 @@ class App:
                 radio=True,
             ),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Other: edit config.json…", lambda: self._open_config()),
+            pystray.MenuItem("Other: edit config.yaml…", lambda: self._open_config()),
         ]
         items += [
             pystray.MenuItem(f"Hotkey: {hk_label}", pystray.Menu(*hotkey_items)),
@@ -683,8 +733,8 @@ class App:
                 lambda: self._toggle_notify(),
                 checked=lambda _: self.cfg["audio_notify"],
             ),
-            pystray.MenuItem("Edit config.json…", lambda: self._open_config()),
-            pystray.MenuItem("Reload config.json", lambda: self._reload_config()),
+            pystray.MenuItem("Edit config.yaml…", lambda: self._open_config()),
+            pystray.MenuItem("Reload config.yaml", lambda: self._reload_config()),
         ]
         return pystray.Menu(*items)
 

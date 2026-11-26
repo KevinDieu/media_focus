@@ -2,3 +2,4 @@
 mypy
 pyinstaller
 pytest
+types-PyYAML

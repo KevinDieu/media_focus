@@ -32,7 +32,10 @@ if ($p.ExitCode -ne 0 -or -not (Test-Path $exe)) { throw "Elevated copy failed (
 # 3. Per-user: migrate old dev config, register autostart, launch.
 New-Item -ItemType Directory -Force $dataDir | Out-Null
 $oldCfg = Join-Path $PSScriptRoot 'config.json'
-if ((Test-Path $oldCfg) -and -not (Test-Path "$dataDir\config.json")) { Copy-Item $oldCfg "$dataDir\config.json" }
+# (The app converts config.json to config.yaml itself on first start.)
+if ((Test-Path $oldCfg) -and -not (Test-Path "$dataDir\config.json") -and -not (Test-Path "$dataDir\config.yaml")) {
+    Copy-Item $oldCfg "$dataDir\config.json"
+}
 Set-ItemProperty $runKey -Name 'MediaFocus' -Value "`"$exe`""
 Start-Process $exe
 

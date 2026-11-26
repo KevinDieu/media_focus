@@ -110,7 +110,8 @@ def config_dir(tmp_path, monkeypatch):
     """Point the config and error log at a temp directory."""
     d = tmp_path / "MediaFocus"
     monkeypatch.setattr(mf, "DATA_DIR", d)
-    monkeypatch.setattr(mf, "CONFIG_PATH", d / "config.json")
+    monkeypatch.setattr(mf, "CONFIG_PATH", d / "config.yaml")
+    monkeypatch.setattr(mf, "LEGACY_CONFIG_PATH", d / "config.json")
     monkeypatch.setattr(mf, "LOG_PATH", d / "error.log")
     return d
 
@@ -121,7 +122,7 @@ def test_load_config_defaults_when_missing(config_dir):
 
 def test_load_config_defaults_when_corrupt(config_dir):
     config_dir.mkdir()
-    (config_dir / "config.json").write_text("{not json", encoding="utf-8")
+    (config_dir / "config.yaml").write_text("{not: [yaml", encoding="utf-8")
     assert mf.load_config() == mf.DEFAULT_CONFIG
 
 
@@ -135,7 +136,7 @@ def test_config_round_trip_creates_directory(config_dir):
     cfg["target"] = "Spotify.exe"
     cfg["audio_devices"][1] = {"id": "{x}", "name": "Speakers"}
     mf.save_config(cfg)
-    assert (config_dir / "config.json").exists()
+    assert (config_dir / "config.yaml").exists()
     assert mf.load_config() == cfg
 
 
@@ -150,7 +151,7 @@ def test_load_config_upgrades_v1_file(config_dir):
 
 def test_load_config_tolerates_hand_edits(config_dir):
     config_dir.mkdir()
-    (config_dir / "config.json").write_text(
+    (config_dir / "config.yaml").write_text(
         '{"audio_hotkey": null, "audio_devices": ["FiiO", {"name": 5, "id": "{a}"}, "extra"],'
         ' "audio_notify": "yes", "target": 3}',
         encoding="utf-8",
@@ -164,8 +165,70 @@ def test_load_config_tolerates_hand_edits(config_dir):
 
 def test_load_config_pads_short_device_list(config_dir):
     config_dir.mkdir()
-    (config_dir / "config.json").write_text('{"audio_devices": ["FiiO"]}', encoding="utf-8")
+    (config_dir / "config.yaml").write_text('{"audio_devices": ["FiiO"]}', encoding="utf-8")
     assert mf.load_config()["audio_devices"] == [{"name": "FiiO"}, {}]
+
+
+def test_saved_config_is_commented_yaml(config_dir):
+    cfg = mf.load_config()
+    cfg["audio_devices"][0] = {"id": "{0.0.0.00000000}.{a827f099}", "name": "Speakers (3- FiiO Q series)"}
+    mf.save_config(cfg)
+    text = (config_dir / "config.yaml").read_text(encoding="utf-8")
+    assert text.startswith("# MediaFocus settings.")
+    assert "audio_hotkey: alt+insert\n" in text
+    assert "name: Speakers (3- FiiO Q series)" in text
+    assert mf.load_config() == cfg  # the braces in the id survive the round trip
+
+
+def test_load_config_reads_hand_written_yaml(config_dir):
+    config_dir.mkdir()
+    (config_dir / "config.yaml").write_text(
+        "target: Spotify.exe\n"
+        "audio_hotkey: ctrl+alt+f12\n"
+        "audio_devices:\n"
+        "  - name: FiiO\n"
+        "  - Speakers (High Definition Audio Device)\n"
+        "audio_notify: no\n",
+        encoding="utf-8",
+    )
+    assert mf.load_config() == {
+        "target": "Spotify.exe",
+        "audio_hotkey": "ctrl+alt+f12",
+        "audio_devices": [{"name": "FiiO"}, {"name": "Speakers (High Definition Audio Device)"}],
+        "audio_notify": False,
+    }
+
+
+@pytest.mark.parametrize("value", ["off", "no", "null", "~", "''"])
+def test_load_config_hotkey_off_values_disable_it(config_dir, value):
+    config_dir.mkdir()
+    (config_dir / "config.yaml").write_text(f"audio_hotkey: {value}\n", encoding="utf-8")
+    assert mf.load_config()["audio_hotkey"] is None
+
+
+def test_load_config_logs_invalid_yaml(config_dir):
+    config_dir.mkdir()
+    (config_dir / "config.yaml").write_text("audio_devices: [unclosed\n", encoding="utf-8")
+    assert mf.load_config() == mf.DEFAULT_CONFIG
+    assert "isn't valid YAML" in (config_dir / "error.log").read_text(encoding="utf-8")
+
+
+def test_load_config_migrates_legacy_json(config_dir):
+    config_dir.mkdir()
+    (config_dir / "config.json").write_text('{"target": "Plex.exe"}', encoding="utf-8")
+    cfg = mf.load_config()
+    assert cfg["target"] == "Plex.exe" and cfg["audio_hotkey"] == "alt+insert"
+    assert not (config_dir / "config.json").exists()
+    assert (config_dir / "config.json.bak").exists()
+    assert mf.load_config() == cfg  # now read from config.yaml
+
+
+def test_load_config_prefers_yaml_over_leftover_json(config_dir):
+    config_dir.mkdir()
+    (config_dir / "config.yaml").write_text("target: chrome\n", encoding="utf-8")
+    (config_dir / "config.json").write_text('{"target": "Plex.exe"}', encoding="utf-8")
+    assert mf.load_config()["target"] == "chrome"
+    assert (config_dir / "config.json").exists()  # left alone
 
 
 # ---------------------------------------------------------------- autostart_command
