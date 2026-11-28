@@ -24,9 +24,12 @@ import ctypes
 import re
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from ctypes import wintypes
 from dataclasses import dataclass
+from typing import Any, TypedDict
+
+from winapi import kernel32, user32
 
 # ---------------------------------------------------------------- COM plumbing
 
@@ -77,7 +80,8 @@ CLSID_MMDeviceEnumerator = GUID.parse("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
 IID_IMMDeviceEnumerator = GUID.parse("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
 CLSID_PolicyConfig = GUID.parse("{870AF99C-171D-4F9E-AF0D-E63DF40C2BC9}")
 IID_IPolicyConfig = GUID.parse("{F8679F50-850A-41CF-9C72-430F290290C8}")
-PKEY_Device_FriendlyName = PROPERTYKEY(
+# Windows SDK name, kept so it can be searched for.
+PKEY_Device_FriendlyName = PROPERTYKEY(  # pylint: disable=invalid-name
     GUID.parse("{A45C254E-DF1C-4EFD-8020-67D146A850E0}"), 14
 )
 
@@ -113,13 +117,13 @@ def _check(hr: int, what: str) -> None:
         raise ComError(f"{what} failed (HRESULT 0x{hr & 0xFFFFFFFF:08X})")
 
 
-def _method(ptr: ctypes.c_void_p, index: int, *argtypes: object) -> Callable[..., int]:
+def _method(ptr: ctypes.c_void_p, index: int, *argtypes: Any) -> Callable[..., int]:
     """Return vtable slot ``index`` of COM object ``ptr`` as a callable.
 
     The returned function takes the method's arguments *without* ``this``.
     """
     vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
-    proto = ctypes.WINFUNCTYPE(HRESULT, ctypes.c_void_p, *argtypes)  # type: ignore[arg-type]
+    proto = ctypes.WINFUNCTYPE(HRESULT, ctypes.c_void_p, *argtypes)
     fn = proto(vtbl[index])
     return lambda *args: fn(ptr, *args)
 
@@ -165,7 +169,9 @@ def _device_id(dev: ctypes.c_void_p) -> str:
     s = ctypes.c_void_p()
     _check(_method(dev, 5, ctypes.POINTER(ctypes.c_void_p))(ctypes.byref(s)), "GetId")
     try:
-        return ctypes.wstring_at(s.value)  # type: ignore[arg-type]
+        if s.value is None:
+            raise ComError("GetId returned no id")
+        return ctypes.wstring_at(s.value)
     finally:
         ole32.CoTaskMemFree(s)
 
@@ -194,6 +200,15 @@ def _device_name(dev: ctypes.c_void_p) -> str:
             ole32.PropVariantClear(ctypes.byref(pv))
     finally:
         _release(store)
+
+
+class DeviceSpec(TypedDict, total=False):
+    """Which audio device a config entry means. See :func:`resolve`."""
+
+    id: str
+    """Exact endpoint id (what the tray menu saves)."""
+    name: str
+    """Device name, or part of one; used when ``id`` is missing or not found."""
 
 
 @dataclass(frozen=True)
@@ -279,7 +294,7 @@ def set_default(device_id: str) -> None:
 # ---------------------------------------------------------------- device choice
 
 
-def resolve(spec: dict[str, str] | None, devices: list[Device]) -> Device | None:
+def resolve(spec: DeviceSpec | None, devices: list[Device]) -> Device | None:
     """Find the active device a config entry refers to.
 
     Matches by exact id first (what the tray menu saves), then by name: an
@@ -407,11 +422,6 @@ UNUSABLE_KEYS = {
     "k151": "K151 sends only key releases, so it can't be a hotkey; use k45 or k56",
 }
 
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-user32.GetKeyboardLayout.argtypes = (wintypes.DWORD,)
-user32.GetKeyboardLayout.restype = ctypes.c_void_p
-user32.MapVirtualKeyExW.argtypes = (wintypes.UINT, wintypes.UINT, ctypes.c_void_p)
-user32.MapVirtualKeyExW.restype = wintypes.UINT
 MAPVK_VSC_TO_VK_EX = 3
 
 
@@ -478,18 +488,6 @@ def format_hotkey(text: str) -> str:
     return "+".join([n for m, n in _MOD_ORDER if mods & m] + [name])
 
 
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-user32.RegisterHotKey.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT)
-user32.UnregisterHotKey.argtypes = (wintypes.HWND, ctypes.c_int)
-user32.PostThreadMessageW.argtypes = (wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-user32.GetMessageW.argtypes = (ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT)
-user32.PeekMessageW.argtypes = (
-    ctypes.POINTER(wintypes.MSG),
-    wintypes.HWND,
-    wintypes.UINT,
-    wintypes.UINT,
-    wintypes.UINT,
-)
 WM_HOTKEY = 0x0312
 WM_APP_REREGISTER = 0x8000 + 1  # WM_APP + 1
 HOTKEY_ID = 1
@@ -545,7 +543,9 @@ class HotkeyThread:
             self.on_status(None)
         else:
             err = ctypes.get_last_error()
-            reason = "already used by another app" if err == 1409 else ctypes.FormatError(err).strip()
+            reason = (
+                "already used by another app" if err == 1409 else ctypes.FormatError(err).strip()
+            )
             self.on_status(f"{format_hotkey(text)}: {reason}")
 
     def _run(self) -> None:
@@ -574,12 +574,12 @@ class AudioToggler:
 
     def __init__(
         self,
-        get_pair: Callable[[], tuple[dict[str, str] | None, dict[str, str] | None]],
+        get_pair: Callable[[], Sequence[DeviceSpec | None]],
         on_result: Callable[[str], None],
     ) -> None:
         """
         Args:
-            get_pair: Returns the two config entries (``{"id", "name"}`` dicts).
+            get_pair: Returns the two config entries.
             on_result: Called with a one-line message after each attempt,
                 e.g. ``"Audio -> Speakers (High Definition Audio Device)"``.
         """
@@ -595,7 +595,8 @@ class AudioToggler:
 
     def toggle(self) -> Device | None:
         """Switch to the other device of the pair now; return it (``None`` if not switched)."""
-        if not self._lock.acquire(blocking=False):
+        # Not `with`: a press during a switch must be dropped, not wait for the lock.
+        if not self._lock.acquire(blocking=False):  # pylint: disable=consider-using-with
             return None
         try:
             specs = self.get_pair()
@@ -608,7 +609,7 @@ class AudioToggler:
             target = pick_next(current, pair)
             if target is None or target.id == current:
                 missing = [
-                    (s or {}).get("name") or "device"
+                    (s or DeviceSpec()).get("name") or "device"
                     for s, d in zip(specs, pair)
                     if d is None
                 ]

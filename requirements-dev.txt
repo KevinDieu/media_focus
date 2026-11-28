@@ -1,5 +1,7 @@
 -r requirements.txt
-mypy
 pyinstaller
+pylint
 pytest
+ruff
+ty
 types-PyYAML

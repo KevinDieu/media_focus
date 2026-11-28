@@ -35,12 +35,11 @@ import winreg
 from collections.abc import Callable
 from ctypes import wintypes
 from pathlib import Path
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 import pystray
 import yaml
 from PIL import Image, ImageDraw
-import audio_switch as audio
 from winrt.windows.media.control import (
     GlobalSystemMediaTransportControlsSession as Session,
 )
@@ -50,6 +49,10 @@ from winrt.windows.media.control import (
 from winrt.windows.media.control import (
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 )
+
+import audio_switch as audio
+from audio_switch import DeviceSpec
+from winapi import HOOKPROC, kernel32, user32
 
 __version__ = "1.3.0"  # semver; see CHANGELOG.md
 
@@ -136,15 +139,6 @@ def log_message(message: str) -> None:
 # ---------------------------------------------------------------- config
 
 
-class DeviceSpec(TypedDict, total=False):
-    """Which audio device an audio-switch slot means. See :func:`audio_switch.resolve`."""
-
-    id: str
-    """Exact endpoint id (what the tray menu saves)."""
-    name: str
-    """Device name, or part of one; used when ``id`` is missing or not found."""
-
-
 class Config(TypedDict):
     """Persisted settings, stored as YAML at :data:`CONFIG_PATH`."""
 
@@ -173,6 +167,9 @@ DEFAULT_CONFIG: Config = {
     ],
     "audio_notify": True,
 }
+
+HotkeySetting = Literal["target_hotkey", "audio_hotkey"]
+"""Config keys that hold a hotkey."""
 
 # Offered in the tray menu; any other hotkey can be typed into config.yaml.
 HOTKEY_PRESETS = (
@@ -250,16 +247,21 @@ def _merge_config(saved: object) -> Config:
         return cfg
     if isinstance(saved.get("target"), str):
         cfg["target"] = saved["target"]
-    for key in ("target_hotkey", "audio_hotkey"):
+    hotkey_keys: tuple[HotkeySetting, ...] = ("target_hotkey", "audio_hotkey")
+    for key in hotkey_keys:
         if key in saved:
             hk = saved[key]
             if hk is None or hk is False:  # YAML reads a bare `off` / `no` as False
-                cfg[key] = None  # type: ignore[literal-required]
+                cfg[key] = None
             elif isinstance(hk, str):
-                cfg[key] = hk.strip() or None  # type: ignore[literal-required]
-    for key in ("target_notify", "audio_notify"):
+                cfg[key] = hk.strip() or None
+    notify_keys: tuple[Literal["target_notify", "audio_notify"], ...] = (
+        "target_notify",
+        "audio_notify",
+    )
+    for key in notify_keys:
         if isinstance(saved.get(key), bool):
-            cfg[key] = saved[key]  # type: ignore[literal-required]
+            cfg[key] = saved[key]
     devices = saved.get("audio_devices")
     if isinstance(devices, list):
         specs = [_device_spec(d) for d in devices[:2]]
@@ -320,9 +322,7 @@ def set_autostart(enabled: bool) -> None:
     Args:
         enabled: ``True`` to start at login, ``False`` to stop doing so.
     """
-    with winreg.OpenKey(
-        winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
-    ) as k:
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
         if enabled:
             winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, autostart_command())
         else:
@@ -379,7 +379,7 @@ class Media:
         asyncio.set_event_loop(self.loop)
         try:
             self.loop.run_until_complete(self._init())
-        except Exception:
+        except Exception:  # pylint: disable=broad-exception-caught  # keep the loop alive
             log_exception("Media initialization failed")
         finally:
             self._ready.set()
@@ -427,14 +427,15 @@ class Media:
                 t = " - ".join(x for x in (p.artist, p.title) if x)
                 if t and (aumid not in titles or self._playing(s)):
                     titles[aumid] = t
-            except Exception:
+            except Exception:  # pylint: disable=broad-exception-caught  # a title is optional
                 pass
         changed = (sessions.keys() != self.sessions.keys()) or titles != self.titles
         self.sessions, self.titles = sessions, titles
         if changed:
             try:
                 self.on_change()
-            except Exception:  # a UI error must never take down the media loop
+            # A UI error must never take down the media loop.
+            except Exception:  # pylint: disable=broad-exception-caught
                 log_exception("on_change callback failed")
 
     @staticmethod
@@ -442,7 +443,7 @@ class Media:
         """Return whether a session is currently playing (``False`` on any error)."""
         try:
             return s.get_playback_info().playback_status == Status.PLAYING
-        except Exception:
+        except Exception:  # pylint: disable=broad-exception-caught  # closing session
             return False
 
     def has(self, aumid: str | None) -> bool:
@@ -477,7 +478,7 @@ class Media:
                 await s.try_skip_previous_async()
             elif vk == VK_MEDIA_STOP:
                 await s.try_stop_async()
-        except Exception:
+        except Exception:  # pylint: disable=broad-exception-caught  # app may have quit
             pass
         await self.refresh()
 
@@ -486,7 +487,6 @@ class Media:
 
 WH_KEYBOARD_LL = 13
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0104, 0x0105
-LRESULT = ctypes.c_ssize_t
 
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
@@ -499,34 +499,6 @@ class KBDLLHOOKSTRUCT(ctypes.Structure):
         ("time", wintypes.DWORD),
         ("dwExtraInfo", ctypes.c_size_t),
     ]
-
-
-# Explicit signatures so 64-bit handles/LPARAMs aren't truncated to 32-bit ints.
-HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-user32.SetWindowsHookExW.argtypes = (
-    ctypes.c_int,
-    HOOKPROC,
-    wintypes.HINSTANCE,
-    wintypes.DWORD,
-)
-user32.SetWindowsHookExW.restype = wintypes.HHOOK
-user32.CallNextHookEx.argtypes = (
-    wintypes.HHOOK,
-    ctypes.c_int,
-    wintypes.WPARAM,
-    wintypes.LPARAM,
-)
-user32.CallNextHookEx.restype = LRESULT
-user32.GetMessageW.argtypes = (
-    ctypes.POINTER(wintypes.MSG),
-    wintypes.HWND,
-    wintypes.UINT,
-    wintypes.UINT,
-)
-kernel32.GetModuleHandleW.restype = wintypes.HMODULE
-kernel32.CreateMutexW.restype = wintypes.HANDLE
 
 
 class MediaKeyHook:
@@ -606,6 +578,15 @@ def make_icon(active: bool) -> Image.Image:
     return img
 
 
+def bind(fn: Callable[..., object], *args: object) -> Callable[..., object]:
+    """``fn(*args)`` as a menu callback: ignores whatever pystray passes.
+
+    pystray calls actions with ``(icon, item)`` and ``checked`` with ``(item)``;
+    binding the arguments now also avoids the late-binding trap in loops.
+    """
+    return lambda *_: fn(*args)
+
+
 def next_target(current: str | None, apps: list[str]) -> str | None:
     """The target the cycle hotkey moves to after ``current``.
 
@@ -619,7 +600,7 @@ def next_target(current: str | None, apps: list[str]) -> str | None:
     return ring[(ring.index(current) + 1) % len(ring)]
 
 
-class App:
+class App:  # pylint: disable=too-many-instance-attributes  # it's the wiring hub
     """Wires together config, the media-session cache, the key hook and the tray."""
 
     def __init__(self) -> None:
@@ -644,7 +625,7 @@ class App:
         )
         # Audio output switching.
         self.toggler = audio.AudioToggler(
-            get_pair=lambda: tuple(self.cfg["audio_devices"]),  # type: ignore[arg-type,return-value]
+            get_pair=lambda: self.cfg["audio_devices"],
             on_result=self._on_audio_result,
         )
         self._poll_audio_once()
@@ -686,7 +667,7 @@ class App:
         if self.cfg["audio_notify"]:
             try:
                 self.icon.notify(message, APP_NAME)
-            except Exception:
+            except Exception:  # pylint: disable=broad-exception-caught  # a toast is optional
                 log_exception("Notification failed")
 
     def _on_hotkey_status(self, error: str | None) -> None:
@@ -696,7 +677,7 @@ class App:
             log_message(f"Audio hotkey not registered: {error}")
             try:
                 self.icon.notify(f"Audio hotkey not active. {error}", APP_NAME)
-            except Exception:
+            except Exception:  # pylint: disable=broad-exception-caught  # a toast is optional
                 pass
         self.icon.update_menu()
 
@@ -719,7 +700,8 @@ class App:
     def _open_config(self) -> None:
         """Open config.yaml in Notepad, saving the current settings first so it exists."""
         save_config(self.cfg)
-        subprocess.Popen(["notepad.exe", str(CONFIG_PATH)])
+        # Fire and forget: Notepad outlives this call.
+        subprocess.Popen(["notepad.exe", str(CONFIG_PATH)])  # pylint: disable=consider-using-with
 
     def _reload_config(self) -> None:
         """Re-read config.yaml after a hand edit and apply it."""
@@ -728,9 +710,14 @@ class App:
         self.target_hotkeys.reregister()
         self._refresh_ui()
 
-    def _hotkey_menu(self, key: str, set_hotkey: Callable[[str | None], None]) -> pystray.Menu:
+    def _hotkey_is(self, key: HotkeySetting, hotkey: str | None) -> bool:
+        return self.cfg[key] == hotkey
+
+    def _hotkey_menu(
+        self, key: HotkeySetting, set_hotkey: Callable[[str | None], None]
+    ) -> pystray.Menu:
         """Hotkey picker for config key ``key``: presets, the current custom one, Disabled."""
-        current = self.cfg[key]  # type: ignore[literal-required]
+        current = self.cfg[key]
         presets = list(HOTKEY_PRESETS)
         if current and current not in presets:
             presets.append(current)
@@ -738,20 +725,20 @@ class App:
             *[
                 pystray.MenuItem(
                     audio.format_hotkey(p),
-                    (lambda p: lambda: set_hotkey(p))(p),
-                    checked=(lambda p: lambda _: self.cfg[key] == p)(p),  # type: ignore[literal-required]
+                    bind(set_hotkey, p),
+                    checked=bind(self._hotkey_is, key, p),
                     radio=True,
                 )
                 for p in presets
             ],
             pystray.MenuItem(
                 "Disabled",
-                lambda: set_hotkey(None),
-                checked=lambda _: not self.cfg[key],  # type: ignore[literal-required]
+                bind(set_hotkey, None),
+                checked=bind(self._hotkey_is, key, None),
                 radio=True,
             ),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Other: edit config.yaml…", lambda: self._open_config()),
+            pystray.MenuItem("Other: edit config.yaml…", self._open_config),
         )
 
     def _audio_menu(self) -> pystray.Menu:
@@ -759,23 +746,27 @@ class App:
         hk = self.cfg["audio_hotkey"]
         hk_label = audio.format_hotkey(hk) if hk else "no hotkey"
         items: list[pystray.MenuItem] = [
-            pystray.MenuItem(f"Swap now  ({hk_label})", lambda: self.toggler.toggle_async()),
+            pystray.MenuItem(f"Swap now  ({hk_label})", self._swap_now),
         ]
         if self.hotkey_error:
-            items.append(pystray.MenuItem(f"⚠ Hotkey not active: {self.hotkey_error}", None, enabled=False))
+            items.append(
+                pystray.MenuItem(f"⚠ Hotkey not active: {self.hotkey_error}", None, enabled=False)
+            )
         items.append(pystray.Menu.SEPARATOR)
         for slot in (0, 1):
             items.append(self._device_slot_menu(slot))
         items += [
-            pystray.MenuItem(f"Hotkey: {hk_label}", self._hotkey_menu("audio_hotkey", self._set_hotkey)),
+            pystray.MenuItem(
+                f"Hotkey: {hk_label}", self._hotkey_menu("audio_hotkey", self._set_hotkey)
+            ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 "Notify on swap",
-                lambda: self._toggle_notify(),
-                checked=lambda _: self.cfg["audio_notify"],
+                self._toggle_notify,
+                checked=bind(self._flag, "audio_notify"),
             ),
-            pystray.MenuItem("Edit config.yaml…", lambda: self._open_config()),
-            pystray.MenuItem("Reload config.yaml", lambda: self._reload_config()),
+            pystray.MenuItem("Edit config.yaml…", self._open_config),
+            pystray.MenuItem("Reload config.yaml", self._reload_config),
         ]
         return pystray.Menu(*items)
 
@@ -794,8 +785,8 @@ class App:
         entries = [
             pystray.MenuItem(
                 d.name + ("  ← current" if d.id == self.audio_default else ""),
-                (lambda d: lambda: self._set_audio_device(slot, d))(d),
-                checked=(lambda d: lambda _: chosen is not None and chosen.id == d.id)(d),
+                bind(self._set_audio_device, slot, d),
+                checked=bind(lambda d: chosen is not None and chosen.id == d.id, d),
                 radio=True,
             )
             for d in self.audio_devices
@@ -835,10 +826,12 @@ class App:
         target = next_target(self.target, list(self.media.sessions))
         self._set_target(target)
         if self.cfg["target_notify"]:
-            message = f"Media keys -> {pretty_name(target)}" if target else "Media keys: Windows default"
+            message = (
+                f"Media keys -> {pretty_name(target)}" if target else "Media keys: Windows default"
+            )
             try:
                 self.icon.notify(message, APP_NAME)
-            except Exception:
+            except Exception:  # pylint: disable=broad-exception-caught  # a toast is optional
                 log_exception("Notification failed")
 
     def _set_target_hotkey(self, hotkey: str | None) -> None:
@@ -854,7 +847,7 @@ class App:
             log_message(f"Next-app hotkey not registered: {error}")
             try:
                 self.icon.notify(f"Next-app hotkey not active. {error}", APP_NAME)
-            except Exception:
+            except Exception:  # pylint: disable=broad-exception-caught  # a toast is optional
                 pass
         self.icon.update_menu()
 
@@ -885,8 +878,8 @@ class App:
         items: list[pystray.MenuItem] = [
             pystray.MenuItem(
                 "Windows default (no override)",
-                lambda: self._set_target(None),
-                checked=lambda _: self.target is None,
+                bind(self._set_target, None),
+                checked=bind(self._target_is, None),
                 radio=True,
             ),
             pystray.Menu.SEPARATOR,
@@ -902,30 +895,35 @@ class App:
                 label += f"  —  {self.media.titles[aumid]}"
             if len(label) > 70:
                 label = label[:69] + "…"
-            # The outer lambdas bind aumid now; a bare closure would see the loop's last value.
+            # bind() captures aumid now; a bare closure would see the loop's last value.
             items.append(
                 pystray.MenuItem(
                     label,
-                    (lambda a: lambda: self._set_target(a))(aumid),
-                    checked=(lambda a: lambda _: self.target == a)(aumid),
+                    bind(self._set_target, aumid),
+                    checked=bind(self._target_is, aumid),
                     radio=True,
                 )
             )
         thk = self.cfg["target_hotkey"]
         thk_label = audio.format_hotkey(thk) if thk else "no hotkey"
         next_items = [
-            pystray.MenuItem(f"Next app now  ({thk_label})", lambda: self._cycle_target()),
+            pystray.MenuItem(f"Next app now  ({thk_label})", self._cycle_target),
         ]
         if self.target_hotkey_error:
             next_items.append(
-                pystray.MenuItem(f"⚠ Hotkey not active: {self.target_hotkey_error}", None, enabled=False)
+                pystray.MenuItem(
+                    f"⚠ Hotkey not active: {self.target_hotkey_error}", None, enabled=False
+                )
             )
         next_items += [
-            pystray.MenuItem(f"Hotkey: {thk_label}", self._hotkey_menu("target_hotkey", self._set_target_hotkey)),
+            pystray.MenuItem(
+                f"Hotkey: {thk_label}",
+                self._hotkey_menu("target_hotkey", self._set_target_hotkey),
+            ),
             pystray.MenuItem(
                 "Notify on change",
-                lambda: self._toggle_target_notify(),
-                checked=lambda _: self.cfg["target_notify"],
+                self._toggle_target_notify,
+                checked=bind(self._flag, "target_notify"),
             ),
         ]
         items += [
@@ -935,37 +933,50 @@ class App:
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 "Start with Windows",
-                lambda: set_autostart(not autostart_enabled()),
-                checked=lambda _: autostart_enabled(),
+                bind(lambda: set_autostart(not autostart_enabled())),
+                checked=bind(autostart_enabled),
             ),
-            pystray.MenuItem("Quit", lambda: self.icon.stop()),
+            pystray.MenuItem("Quit", self._quit),
             pystray.MenuItem(f"{APP_NAME} {__version__}", None, enabled=False),
         ]
         return items
+
+    def _flag(self, key: Literal["target_notify", "audio_notify"]) -> bool:
+        # Reads self.cfg on each call: _reload_config replaces the dict.
+        return self.cfg[key]
+
+    def _swap_now(self) -> None:
+        # Looked up on click: the menu can be built before self.toggler exists.
+        self.toggler.toggle_async()
+
+    def _target_is(self, aumid: str | None) -> bool:
+        return self.target == aumid
+
+    def _quit(self) -> None:
+        self.icon.stop()
 
     def run(self) -> None:
         """Show the tray icon and block until Quit is chosen."""
         self.icon.run()
 
 
-_instance_mutex: int | None = None  # held for the process lifetime
-
-
-def single_instance() -> bool:
+def single_instance() -> int | None:
     """Claim a per-session named mutex.
 
     Returns:
-        ``True`` if this is the only running instance, ``False`` if another
-        instance already holds the mutex.
+        The mutex handle if this is the only running instance (keep it for the
+        process lifetime), or ``None`` if another instance already holds it.
     """
-    global _instance_mutex
-    _instance_mutex = kernel32.CreateMutexW(None, False, f"Local\\{APP_NAME}")
-    return ctypes.get_last_error() != 183  # ERROR_ALREADY_EXISTS
+    handle = kernel32.CreateMutexW(None, False, f"Local\\{APP_NAME}")
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        return None
+    return handle
 
 
 def main() -> None:
     """Entry point: enforce a single instance, run the app, log crashes to disk."""
-    if not single_instance():
+    mutex = single_instance()
+    if mutex is None:
         return
     # Background-thread crashes would otherwise vanish (no console in the exe).
     threading.excepthook = lambda args: log_exception(

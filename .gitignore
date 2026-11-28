@@ -8,6 +8,7 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .mypy_cache/
+.ruff_cache/
 
 # Leftover settings file from early versions (settings now live in %APPDATA%\MediaFocus)
 config.json

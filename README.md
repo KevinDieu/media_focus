@@ -122,7 +122,9 @@ It runs at login rather than as a Windows service. A service runs outside your d
 python -m pip install -r requirements-dev.txt
 python media_focus.py                         # run from source (with a console, so you see errors)
 python -m pytest                              # unit tests
-python -m mypy --ignore-missing-imports media_focus.py audio_switch.py
+python -m ruff format *.py tests              # format
+python -m ty check *.py tests                 # type check
+python -m pylint *.py tests                   # lint
 ```
 
 The tests don't need real hardware, and they never change your real audio device. They feed hand-built key events to the hook and use fake media sessions, and they never touch your real registry or settings. When run from source, MediaFocus uses the same `%APPDATA%\MediaFocus` settings as the installed copy. Running from source while the installed copy is running exits immediately, because only one copy can run. Quit the tray icon first.
