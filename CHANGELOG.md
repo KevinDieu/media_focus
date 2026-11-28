@@ -10,6 +10,19 @@ To cut a release: bump `__version__` in `media_focus.py`, move the
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-11-27
+
+### Added
+- App names come from Windows: the name registered for an app's ID (what the
+  Start menu shows) is used when MediaFocus has no built-in name for it.
+- `app_names` in config.yaml sets the name shown for any app ID. "Edit
+  config.yaml…" now lists the IDs of the apps with media open, to copy from.
+- Unbranded Chromium-based apps (such as Spotify), whose ID is the same for all
+  of them, show as "Chromium app" instead of a long code.
+
+### Changed
+- The hotkey popup always appears on the primary monitor.
+
 ## [1.4.0] - 2026-11-27
 
 ### Changed

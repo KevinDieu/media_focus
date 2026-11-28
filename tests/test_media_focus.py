@@ -94,6 +94,12 @@ def key_event(hook: Any, vk: int, msg: int) -> int:
 # ---------------------------------------------------------------- pretty_name
 
 
+@pytest.fixture(autouse=True)
+def no_shell_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests independent of which apps this PC has registered."""
+    monkeypatch.setattr(mf.appname, "shell_name", lambda aumid: None)
+
+
 @pytest.mark.parametrize(
     "aumid, expected",
     [
@@ -216,6 +222,7 @@ def test_load_config_reads_hand_written_yaml(config_dir: Path) -> None:
         "audio_devices": [{"name": "FiiO"}, {"name": "Speakers (High Definition Audio Device)"}],
         "audio_notify": False,
         "notify_sound": True,
+        "app_names": {},
     }
 
 
@@ -696,3 +703,39 @@ def test_feedback_falls_back_to_a_toast_without_the_popup() -> None:
 def test_osd_sits_centered_above_the_taskbar() -> None:
     # 1920x1080 monitor at x=1920 with a 48 px taskbar, 200x40 popup, 96 DPI.
     assert mf.osd.place((1920, 0, 3840, 1032), (200, 40), 96) == (2780, 928)
+
+
+# ---------------------------------------------------------------- app names
+
+
+def test_pretty_name_uses_the_name_windows_registered(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mf.appname, "shell_name", {"Vendor.Player_x!App": "Cool Player"}.get)
+    assert mf.pretty_name("Vendor.Player_x!App") == "Cool Player"
+    assert mf.pretty_name("Spotify.exe") == "Spotify"  # KNOWN_APPS still wins
+
+
+def test_pretty_name_labels_anonymous_chromium_apps() -> None:
+    assert mf.pretty_name("Chromium.Z2NVAA35CF3JFJCXYQJQQLKK2I") == "Chromium app"
+
+
+def test_app_names_from_config_win() -> None:
+    app = make_app(None)
+    app.cfg["app_names"] = {"Chromium.Z2NVAA35CF3JFJCXYQJQQLKK2I": "Spotify"}
+    assert app.app_name("Chromium.Z2NVAA35CF3JFJCXYQJQQLKK2I") == "Spotify"
+    assert app.app_name("Plex.exe") == "Plex"
+
+
+def test_load_config_reads_app_names_and_drops_bad_entries(config_dir: Path) -> None:
+    config_dir.mkdir()
+    (config_dir / "config.yaml").write_text(
+        "app_names:\n  Chromium.ABC: ' Spotify '\n  Other.App: 5\n  Empty.App: ''\n",
+        encoding="utf-8",
+    )
+    assert mf.load_config()["app_names"] == {"Chromium.ABC": "Spotify"}
+
+
+def test_saved_config_lists_open_app_ids(config_dir: Path) -> None:
+    mf.save_config(mf.load_config(), {"Chromium.ABC": "Chromium app"})
+    text = (config_dir / "config.yaml").read_text(encoding="utf-8")
+    assert "#   Chromium.ABC   (Chromium app)" in text
+    assert mf.load_config() == mf.DEFAULT_CONFIG  # the list is only a comment

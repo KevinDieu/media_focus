@@ -6,8 +6,7 @@ replaces its text immediately on every :meth:`Osd.show`, restarts its timer,
 and fades out shortly after the last press.
 
 The window never takes focus (``WS_EX_NOACTIVATE``), lets clicks through
-(``WS_EX_TRANSPARENT``), and shows bottom-center on the monitor of the focused
-window. It lives on its own thread with its own message loop; :meth:`Osd.show`
+(``WS_EX_TRANSPARENT``), and shows bottom-center on the primary monitor. It lives on its own thread with its own message loop; :meth:`Osd.show`
 is safe to call from any thread.
 """
 
@@ -125,9 +124,8 @@ user32.InvalidateRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT), 
 user32.GetDC.argtypes = (wintypes.HWND,)
 user32.GetDC.restype = wintypes.HDC
 user32.ReleaseDC.argtypes = (wintypes.HWND, wintypes.HDC)
-user32.GetForegroundWindow.restype = wintypes.HWND
-user32.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
-user32.MonitorFromWindow.restype = wintypes.HMONITOR
+user32.MonitorFromPoint.argtypes = (wintypes.POINT, wintypes.DWORD)
+user32.MonitorFromPoint.restype = wintypes.HMONITOR
 user32.GetMonitorInfoW.argtypes = (wintypes.HMONITOR, ctypes.POINTER(MONITORINFO))
 user32.SetWindowRgn.argtypes = (wintypes.HWND, _H, wintypes.BOOL)
 user32.SetThreadDpiAwarenessContext.argtypes = (ctypes.c_void_p,)
@@ -313,7 +311,8 @@ class Osd:
 
     def _show(self, hwnd: int) -> None:
         """Size and place the window for the current text, show it, restart the timer."""
-        monitor = user32.MonitorFromWindow(user32.GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY)
+        # (0, 0) is always on the primary monitor.
+        monitor = user32.MonitorFromPoint(wintypes.POINT(0, 0), MONITOR_DEFAULTTOPRIMARY)
         info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
         user32.GetMonitorInfoW(monitor, ctypes.byref(info))
         dpi_x, dpi_y = wintypes.UINT(96), wintypes.UINT(96)

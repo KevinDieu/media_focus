@@ -27,6 +27,7 @@ import copy
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -51,12 +52,13 @@ from winrt.windows.media.control import (
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 )
 
+import appname
 import audio_switch as audio
 import osd
 from audio_switch import DeviceSpec
 from winapi import HOOKPROC, kernel32, user32
 
-__version__ = "1.4.0"  # semver; see CHANGELOG.md
+__version__ = "1.5.0"  # semver; see CHANGELOG.md
 
 APP_NAME = "MediaFocus"
 DATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
@@ -92,12 +94,20 @@ KNOWN_APPS: dict[str, str] = {
 }
 
 
+CHROMIUM_USER_ID = re.compile(r"Chromium\.[A-Z2-7]{26}")
+"""The ID Chromium gives any unbranded Chromium-based app (Spotify, for one): "Chromium."
+plus a code derived from the Windows user, not the app, so it can't say which app it is."""
+
+
 def pretty_name(aumid: str) -> str:
     """Turn an AppUserModelID into a short, human-readable app name.
 
-    Uses :data:`KNOWN_APPS` first, then falls back to heuristics:
-    ``"Spotify.exe"`` -> ``"Spotify"``, and for packaged apps of the form
-    ``"Publisher.App_hash!AppId"`` it keeps the most meaningful segment.
+    In order: :data:`KNOWN_APPS`; the name Windows has registered for the ID
+    (see :mod:`appname`); "Chromium app" for :data:`CHROMIUM_USER_ID`; then
+    heuristics: ``"Spotify.exe"`` -> ``"Spotify"``, and for packaged apps of
+    the form ``"Publisher.App_hash!AppId"`` the most meaningful segment.
+    Names set in config (``app_names``) win over all of these; see
+    :meth:`App.app_name`.
 
     Args:
         aumid: The session's ``source_app_user_model_id``.
@@ -107,6 +117,11 @@ def pretty_name(aumid: str) -> str:
     """
     if aumid in KNOWN_APPS:
         return KNOWN_APPS[aumid]
+    registered = appname.shell_name(aumid)
+    if registered:
+        return registered
+    if CHROMIUM_USER_ID.fullmatch(aumid):
+        return "Chromium app"
     name = aumid.split("!")[-1]  # packaged apps: Package_hash!AppId
     if name.lower().endswith(".exe"):
         name = name[:-4]
@@ -158,6 +173,8 @@ class Config(TypedDict):
     """Show a notification after each swap."""
     notify_sound: bool
     """Play Windows' notification sound with each hotkey notification."""
+    app_names: dict[str, str]
+    """AppUserModelID -> the name to show for it, for apps whose ID says nothing useful."""
 
 
 DEFAULT_CONFIG: Config = {
@@ -171,6 +188,7 @@ DEFAULT_CONFIG: Config = {
     ],
     "audio_notify": True,
     "notify_sound": True,
+    "app_names": {},
 }
 
 HotkeySetting = Literal["target_hotkey", "audio_hotkey"]
@@ -207,6 +225,9 @@ CONFIG_HEADER = """\
 #                menu fills it in) and/or a name; a partial name like "FiiO" is enough.
 # audio_notify:  show a popup after each swap (true/false).
 # notify_sound:  play Windows' notification sound with those popups (true/false).
+# app_names:     names to show for apps whose ID is unhelpful, as  app ID: name.
+#                e.g.  Chromium.Z2NVAA35CF3JFJCXYQJQQLKK2I: Spotify
+#                "Edit config.yaml…" in the tray lists the IDs of the apps open now.
 
 """
 
@@ -269,6 +290,11 @@ def _merge_config(saved: object) -> Config:
     for key in notify_keys:
         if isinstance(saved.get(key), bool):
             cfg[key] = saved[key]
+    names = saved.get("app_names")
+    if isinstance(names, dict):
+        cfg["app_names"] = {
+            str(k): str(v).strip() for k, v in names.items() if isinstance(v, str) and v.strip()
+        }
     devices = saved.get("audio_devices")
     if isinstance(devices, list):
         specs = [_device_spec(d) for d in devices[:2]]
@@ -289,11 +315,21 @@ def _device_spec(raw: object) -> DeviceSpec:
     return spec
 
 
-def save_config(cfg: Config) -> None:
-    """Write the config to disk as commented YAML, creating the data directory if needed."""
+def save_config(cfg: Config, open_apps: dict[str, str] | None = None) -> None:
+    """Write the config to disk as commented YAML, creating the data directory if needed.
+
+    Args:
+        cfg: The settings.
+        open_apps: App ID -> display name of the apps with media open now. Listed
+            in a comment, so the IDs can be copied into ``app_names``.
+    """
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    header = CONFIG_HEADER
+    if open_apps:
+        lines = "".join(f"#   {aumid}   ({name})\n" for aumid, name in open_apps.items())
+        header += f"# Apps with media open when this file was saved:\n{lines}\n"
     body = yaml.safe_dump(dict(cfg), sort_keys=False, allow_unicode=True, width=1000)
-    CONFIG_PATH.write_text(CONFIG_HEADER + body, encoding="utf-8")
+    CONFIG_PATH.write_text(header + body, encoding="utf-8")
 
 
 # ---------------------------------------------------------------- autostart
@@ -723,8 +759,11 @@ class App:  # it's the wiring hub
         save_config(self.cfg)
 
     def _open_config(self) -> None:
-        """Open config.yaml in Notepad, saving the current settings first so it exists."""
-        save_config(self.cfg)
+        """Open config.yaml in Notepad, saving the current settings first so it exists.
+
+        The saved file lists the IDs of the open media apps, for ``app_names``.
+        """
+        save_config(self.cfg, {a: self.app_name(a) for a in self.media.sessions})
         # Fire and forget: Notepad outlives this call.
         subprocess.Popen(["notepad.exe", str(CONFIG_PATH)])
 
@@ -852,7 +891,7 @@ class App:  # it's the wiring hub
         self._set_target(target)
         if self.cfg["target_notify"]:
             self._feedback(
-                f"Media keys → {pretty_name(target)}" if target else "Media keys: Windows default"
+                f"Media keys → {self.app_name(target)}" if target else "Media keys: Windows default"
             )
 
     def _set_target_hotkey(self, hotkey: str | None) -> None:
@@ -883,9 +922,9 @@ class App:  # it's the wiring hub
         if t is None:
             tip = "Media keys: Windows default"
         elif active:
-            tip = f"Media keys → {pretty_name(t)}"
+            tip = f"Media keys → {self.app_name(t)}"
         else:
-            tip = f"Media keys → {pretty_name(t)} (not running; using Windows default)"
+            tip = f"Media keys → {self.app_name(t)} (not running; using Windows default)"
         self.icon.icon = make_icon(active)
         self.icon.title = tip[:127]  # Windows tooltip limit
         self.icon.update_menu()
@@ -909,7 +948,7 @@ class App:  # it's the wiring hub
         if not apps:
             items.append(pystray.MenuItem("(no media apps open)", None, enabled=False))
         for aumid in apps:
-            label = pretty_name(aumid)
+            label = self.app_name(aumid)
             if aumid not in self.media.sessions:
                 label += "  (not running)"
             elif self.media.titles.get(aumid):
@@ -961,6 +1000,10 @@ class App:  # it's the wiring hub
             pystray.MenuItem(f"{APP_NAME} {__version__}", None, enabled=False),
         ]
         return items
+
+    def app_name(self, aumid: str) -> str:
+        """Display name for an app: the config's ``app_names`` entry, else :func:`pretty_name`."""
+        return self.cfg["app_names"].get(aumid) or pretty_name(aumid)
 
     def _flag(self, key: Literal["target_notify", "audio_notify"]) -> bool:
         # Reads self.cfg on each call: _reload_config replaces the dict.
