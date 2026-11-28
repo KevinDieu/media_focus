@@ -379,7 +379,7 @@ class Media:
         asyncio.set_event_loop(self.loop)
         try:
             self.loop.run_until_complete(self._init())
-        except Exception:  # pylint: disable=broad-exception-caught  # keep the loop alive
+        except Exception:  # keep the loop alive
             log_exception("Media initialization failed")
         finally:
             self._ready.set()
@@ -427,7 +427,7 @@ class Media:
                 t = " - ".join(x for x in (p.artist, p.title) if x)
                 if t and (aumid not in titles or self._playing(s)):
                     titles[aumid] = t
-            except Exception:  # pylint: disable=broad-exception-caught  # a title is optional
+            except Exception:  # a title is optional
                 pass
         changed = (sessions.keys() != self.sessions.keys()) or titles != self.titles
         self.sessions, self.titles = sessions, titles
@@ -435,7 +435,7 @@ class Media:
             try:
                 self.on_change()
             # A UI error must never take down the media loop.
-            except Exception:  # pylint: disable=broad-exception-caught
+            except Exception:
                 log_exception("on_change callback failed")
 
     @staticmethod
@@ -443,7 +443,7 @@ class Media:
         """Return whether a session is currently playing (``False`` on any error)."""
         try:
             return s.get_playback_info().playback_status == Status.PLAYING
-        except Exception:  # pylint: disable=broad-exception-caught  # closing session
+        except Exception:  # closing session
             return False
 
     def has(self, aumid: str | None) -> bool:
@@ -478,7 +478,7 @@ class Media:
                 await s.try_skip_previous_async()
             elif vk == VK_MEDIA_STOP:
                 await s.try_stop_async()
-        except Exception:  # pylint: disable=broad-exception-caught  # app may have quit
+        except Exception:  # app may have quit
             pass
         await self.refresh()
 
@@ -600,7 +600,7 @@ def next_target(current: str | None, apps: list[str]) -> str | None:
     return ring[(ring.index(current) + 1) % len(ring)]
 
 
-class App:  # pylint: disable=too-many-instance-attributes  # it's the wiring hub
+class App:  # it's the wiring hub
     """Wires together config, the media-session cache, the key hook and the tray."""
 
     def __init__(self) -> None:
@@ -667,7 +667,7 @@ class App:  # pylint: disable=too-many-instance-attributes  # it's the wiring hu
         if self.cfg["audio_notify"]:
             try:
                 self.icon.notify(message, APP_NAME)
-            except Exception:  # pylint: disable=broad-exception-caught  # a toast is optional
+            except Exception:  # a toast is optional
                 log_exception("Notification failed")
 
     def _on_hotkey_status(self, error: str | None) -> None:
@@ -677,7 +677,7 @@ class App:  # pylint: disable=too-many-instance-attributes  # it's the wiring hu
             log_message(f"Audio hotkey not registered: {error}")
             try:
                 self.icon.notify(f"Audio hotkey not active. {error}", APP_NAME)
-            except Exception:  # pylint: disable=broad-exception-caught  # a toast is optional
+            except Exception:  # a toast is optional
                 pass
         self.icon.update_menu()
 
@@ -701,7 +701,7 @@ class App:  # pylint: disable=too-many-instance-attributes  # it's the wiring hu
         """Open config.yaml in Notepad, saving the current settings first so it exists."""
         save_config(self.cfg)
         # Fire and forget: Notepad outlives this call.
-        subprocess.Popen(["notepad.exe", str(CONFIG_PATH)])  # pylint: disable=consider-using-with
+        subprocess.Popen(["notepad.exe", str(CONFIG_PATH)])
 
     def _reload_config(self) -> None:
         """Re-read config.yaml after a hand edit and apply it."""
@@ -831,7 +831,7 @@ class App:  # pylint: disable=too-many-instance-attributes  # it's the wiring hu
             )
             try:
                 self.icon.notify(message, APP_NAME)
-            except Exception:  # pylint: disable=broad-exception-caught  # a toast is optional
+            except Exception:  # a toast is optional
                 log_exception("Notification failed")
 
     def _set_target_hotkey(self, hotkey: str | None) -> None:
@@ -847,7 +847,7 @@ class App:  # pylint: disable=too-many-instance-attributes  # it's the wiring hu
             log_message(f"Next-app hotkey not registered: {error}")
             try:
                 self.icon.notify(f"Next-app hotkey not active. {error}", APP_NAME)
-            except Exception:  # pylint: disable=broad-exception-caught  # a toast is optional
+            except Exception:  # a toast is optional
                 pass
         self.icon.update_menu()
 

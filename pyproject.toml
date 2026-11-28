@@ -1,8 +1,17 @@
 # Tool settings only; MediaFocus is built with build.ps1 (PyInstaller), not packaged.
 
+# Ruff settings, kept here so the repo works on its own.
 [tool.ruff]
 line-length = 100
 target-version = "py313"
+
+[tool.ruff.lint]
+# Only rules that catch real bugs or are mechanical and auto-fixable.
+select = ["F", "E4", "E7", "E9", "B", "PLE", "I", "UP"]
+ignore = [
+    "E731",  # lambda assignment: style only
+    "E741",  # ambiguous names like `l`: style only
+]
 
 [tool.ty.environment]
 python-version = "3.13"
@@ -10,16 +19,3 @@ python-version = "3.13"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
-
-[tool.pylint.main]
-# winrt's classes are generated at import time, so pylint can't see them (no-name-in-module).
-ignored-modules = ["winrt"]
-
-[tool.pylint.format]
-max-line-length = 100
-
-[tool.pylint."messages control"]
-disable = [
-    # ctypes Structures, TypedDicts, dataclasses and test fakes are meant to have few methods.
-    "too-few-public-methods",
-]

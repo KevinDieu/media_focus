@@ -81,9 +81,7 @@ IID_IMMDeviceEnumerator = GUID.parse("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
 CLSID_PolicyConfig = GUID.parse("{870AF99C-171D-4F9E-AF0D-E63DF40C2BC9}")
 IID_IPolicyConfig = GUID.parse("{F8679F50-850A-41CF-9C72-430F290290C8}")
 # Windows SDK name, kept so it can be searched for.
-PKEY_Device_FriendlyName = PROPERTYKEY(  # pylint: disable=invalid-name
-    GUID.parse("{A45C254E-DF1C-4EFD-8020-67D146A850E0}"), 14
-)
+PKEY_Device_FriendlyName = PROPERTYKEY(GUID.parse("{A45C254E-DF1C-4EFD-8020-67D146A850E0}"), 14)
 
 CLSCTX_ALL = 0x17
 COINIT_MULTITHREADED = 0x0
@@ -596,7 +594,7 @@ class AudioToggler:
     def toggle(self) -> Device | None:
         """Switch to the other device of the pair now; return it (``None`` if not switched)."""
         # Not `with`: a press during a switch must be dropped, not wait for the lock.
-        if not self._lock.acquire(blocking=False):  # pylint: disable=consider-using-with
+        if not self._lock.acquire(blocking=False):
             return None
         try:
             specs = self.get_pair()
@@ -610,7 +608,7 @@ class AudioToggler:
             if target is None or target.id == current:
                 missing = [
                     (s or DeviceSpec()).get("name") or "device"
-                    for s, d in zip(specs, pair)
+                    for s, d in zip(specs[:2], pair, strict=True)
                     if d is None
                 ]
                 self.on_result(

@@ -5,11 +5,6 @@ fed hand-built KBDLLHOOKSTRUCTs, and WinRT media sessions are replaced with
 fakes. Nothing here touches the real registry, config, or media sessions.
 """
 
-# Tests reach into internals on purpose, pytest passes fixtures by parameter name, and test
-# names already say what each test checks.
-# pylint: disable=protected-access,redefined-outer-name
-# pylint: disable=missing-function-docstring,missing-class-docstring
-
 import asyncio
 import copy
 import ctypes

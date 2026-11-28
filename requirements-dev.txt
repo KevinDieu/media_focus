@@ -1,6 +1,5 @@
 -r requirements.txt
 pyinstaller
-pylint
 pytest
 ruff
 ty

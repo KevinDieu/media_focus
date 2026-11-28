@@ -3,11 +3,6 @@ the toggle decision. COM calls are replaced with fakes; nothing here changes the
 real default audio device or registers a real hotkey.
 """
 
-# Tests reach into internals on purpose, pytest passes fixtures by parameter name, and test
-# names already say what each test checks.
-# pylint: disable=protected-access,redefined-outer-name
-# pylint: disable=missing-function-docstring,missing-class-docstring
-
 from typing import Any
 
 import pytest
