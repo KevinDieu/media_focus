@@ -43,6 +43,10 @@ Right-click the tray icon (a play button):
 
 The icon is **green** while it's sending keys to the pinned app. It's **gray** when it's on Windows default or the pinned app isn't open.
 
+### Next-app hotkey
+
+A hotkey can step the pin through the open media apps, in menu order, then **Windows default**, then back to the first app. For example: Plex → Firefox → Spotify → Windows default → Plex. It's off until you set one in the **Next app** submenu (or `target_hotkey` in config.yaml). The submenu also has **Next app now** and **Notify on change**, which shows a notification naming the new target.
+
 ### Audio switch
 
 Press **Alt+Insert** (by default) to flip the default playback device between two devices, for example headphones and speakers. It works while a fullscreen game has focus, so you don't have to dig out the taskbar's sound picker. It sets the default for all three Windows roles (console, multimedia and communications), so games, media and voice chat apps set to "Default" all follow.
@@ -61,6 +65,8 @@ Settings are in `%APPDATA%\MediaFocus\config.yaml`. The file starts with a comme
 
 ```yaml
 target: Spotify.exe
+target_hotkey: k56
+target_notify: true
 audio_hotkey: alt+insert
 audio_devices:
 - name: FiiO
@@ -70,7 +76,8 @@ audio_notify: true
 
 Saving from the tray menu rewrites the file, so comments you add yourself aren't kept. Versions before 1.2.0 used `config.json`. On first start it's converted to `config.yaml` automatically, and the old file is kept as `config.json.bak`.
 
-- `audio_hotkey`: modifiers `ctrl`, `alt`, `shift` and `win`, plus one key: a letter, a digit, `f1` to `f24`, `insert`, `delete`, `home`, `end`, `pageup`, `pagedown`, the arrow keys, `num0` to `num9`, `pause`, `scrolllock`, `space`, or punctuation. Use `null` or `off` to turn the hotkey off. If another app has already taken the combination, the menu shows a warning.
+- `audio_hotkey`: modifiers `ctrl`, `alt`, `shift` and `win`, plus one key: a letter, a digit, `f1` to `f24`, `insert`, `delete`, `home`, `end`, `pageup`, `pagedown`, the arrow keys, `num0` to `num9`, `pause`, `scrolllock`, `space`, or punctuation. Use `null` or `off` to turn the hotkey off. If another app has already taken the combination, the menu shows a warning. `target_hotkey` takes the same values.
+- **Keys from keyboard remapping apps:** `k14`, `k45`, `k56`, `k150` and `k151` are the international (ISO, Japanese, Korean) keys that apps like AULA's let you assign, named the way those apps name them. A US keyboard doesn't have them, which makes them good hotkeys: in the keyboard app, map e.g. Fn+Del to K56, then use `k56` here. On a US layout, `k56` and `k45` work. `k14`, `k150` and `k151` have no key code on a US layout, so the menu shows a warning if you pick one. `k42` is refused: Windows treats it as the backslash key, so using it would take over `\`.
 - `audio_devices`: each entry can have an `id` (the tray menu saves this) and/or a `name`. The match goes by `id` first, then by exact name, then by any device whose name contains `name`, so `"FiiO"` alone is enough. Windows' port-number prefix (the `3-` in `Speakers (3- FiiO Q series)`) is ignored, so a USB device still matches after you plug it into another port.
 
 ## How it works

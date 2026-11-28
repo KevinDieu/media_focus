@@ -387,28 +387,76 @@ KEYS: dict[str, tuple[int, str]] = {
 }
 
 
+# Extra keys some keyboards' remapping software (e.g. AULA) can assign, named the
+# way that software names them: the key-position numbers of the international
+# (ISO / JIS / Korean) keys. A US keyboard has none of them physically, which
+# makes the unused ones good hotkeys: bind e.g. Fn+Del to "K56" in the keyboard
+# app and use ``k56`` here. Value: (scan code, display name). Their virtual-key
+# code depends on the keyboard layout, so it's looked up when the hotkey is parsed.
+SCAN_KEYS: dict[str, tuple[int, str]] = {
+    "k14": (0x7D, "K14"),  # JIS Yen
+    "k45": (0x56, "K45"),  # ISO extra key left of Z (VK_OEM_102)
+    "k56": (0x73, "K56"),  # JIS Ro / Brazilian ABNT C1
+    "k150": (0xF2, "K150"),  # Korean Hangul / LANG1
+    "k151": (0xF1, "K151"),  # Korean Hanja / LANG2
+}
+
+# Keys that look free but aren't: name -> why.
+UNUSABLE_KEYS = {
+    "k42": "K42 is the same key as backslash, so it would take over your backslash key",
+}
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+user32.GetKeyboardLayout.argtypes = (wintypes.DWORD,)
+user32.GetKeyboardLayout.restype = ctypes.c_void_p
+user32.MapVirtualKeyExW.argtypes = (wintypes.UINT, wintypes.UINT, ctypes.c_void_p)
+user32.MapVirtualKeyExW.restype = wintypes.UINT
+MAPVK_VSC_TO_VK_EX = 3
+
+
+def scan_to_vk(scan: int) -> int:
+    """Virtual-key code the current keyboard layout gives scan code ``scan`` (0: none)."""
+    return int(user32.MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, user32.GetKeyboardLayout(0)))
+
+
 class HotkeyError(ValueError):
     """A hotkey string couldn't be parsed."""
+
+
+def _split(text: str) -> tuple[int, str]:
+    """Split a hotkey string into (modifier flags, key name); validates the names."""
+    mods, key = 0, None
+    for p in text.replace(" ", "").lower().split("+"):
+        if p in _MODS:
+            mods |= _MODS[p]
+        elif p in KEYS or p in SCAN_KEYS:
+            if key is not None:
+                raise HotkeyError(f"{text!r}: more than one key")
+            key = p
+        elif p in UNUSABLE_KEYS:
+            raise HotkeyError(f"{text!r}: {UNUSABLE_KEYS[p]}")
+        else:
+            raise HotkeyError(f"{text!r}: unknown key {p!r}")
+    if key is None:
+        raise HotkeyError(f"{text!r}: no key, only modifiers")
+    return mods, key
 
 
 def parse_hotkey(text: str) -> tuple[int, int]:
     """Parse ``"alt+insert"`` (case and spaces don't matter) into ``(mods, vk)``.
 
     Raises:
-        HotkeyError: Unknown key or modifier, or not exactly one non-modifier key.
+        HotkeyError: Unknown key or modifier, not exactly one non-modifier key,
+            or a :data:`SCAN_KEYS` key the current keyboard layout has no
+            virtual-key code for.
     """
-    mods, vk = 0, None
-    for p in text.replace(" ", "").lower().split("+"):
-        if p in _MODS:
-            mods |= _MODS[p]
-        elif p in KEYS:
-            if vk is not None:
-                raise HotkeyError(f"{text!r}: more than one key")
-            vk = KEYS[p][0]
-        else:
-            raise HotkeyError(f"{text!r}: unknown key {p!r}")
-    if vk is None:
-        raise HotkeyError(f"{text!r}: no key, only modifiers")
+    mods, key = _split(text)
+    if key in KEYS:
+        return mods, KEYS[key][0]
+    scan, name = SCAN_KEYS[key]
+    vk = scan_to_vk(scan)
+    if not vk:
+        raise HotkeyError(f"{text!r}: {name} has no key code on this keyboard layout")
     return mods, vk
 
 
@@ -418,14 +466,17 @@ def format_hotkey(text: str) -> str:
     Returns the input unchanged if it doesn't parse.
     """
     try:
-        mods, vk = parse_hotkey(text)
+        mods, key = _split(text)
     except HotkeyError:
         return text
-    key = next(name for code, name in KEYS.values() if code == vk)
-    return "+".join([n for m, n in _MOD_ORDER if mods & m] + [key])
+    if key in SCAN_KEYS:
+        name = SCAN_KEYS[key][1]
+    else:
+        vk = KEYS[key][0]
+        name = next(n for code, n in KEYS.values() if code == vk)
+    return "+".join([n for m, n in _MOD_ORDER if mods & m] + [name])
 
 
-user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 user32.RegisterHotKey.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT)
 user32.UnregisterHotKey.argtypes = (wintypes.HWND, ctypes.c_int)

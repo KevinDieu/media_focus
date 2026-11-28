@@ -6,14 +6,16 @@ hook and sends them straight to the chosen app's Windows media session
 guess. If the pinned app has no media session open, the key passes through to
 Windows as usual.
 
-Also swaps the default audio output between two devices on a global hotkey;
-see :mod:`audio_switch`.
+A global hotkey cycles the pinned app through the open media apps and Windows'
+default. Another swaps the default audio output between two devices; see
+:mod:`audio_switch`.
 
 Threads:
     main     -- pystray's tray icon and menu (Win32 message loop).
     hook     -- the low-level keyboard hook and its own message loop.
     asyncio  -- all WinRT media-session calls, owned by :class:`Media`.
-    hotkey   -- RegisterHotKey message loop for the audio-swap hotkey.
+    hotkey   -- RegisterHotKey message loops, one per hotkey (target cycle,
+                audio swap).
     audio-*  -- device-list polling, and a short-lived worker per swap.
 
 Run with pythonw.exe (or the packaged MediaFocus.exe) to avoid a console window.
@@ -49,7 +51,7 @@ from winrt.windows.media.control import (
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 )
 
-__version__ = "1.2.0"  # semver; see CHANGELOG.md
+__version__ = "1.3.0"  # semver; see CHANGELOG.md
 
 APP_NAME = "MediaFocus"
 DATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
@@ -148,6 +150,10 @@ class Config(TypedDict):
 
     target: str | None
     """AppUserModelID of the pinned app, or ``None`` for Windows' default routing."""
+    target_hotkey: str | None
+    """Hotkey that pins the next media app (see :func:`next_target`); ``None`` disables it."""
+    target_notify: bool
+    """Show a notification after each target change made with the hotkey."""
     audio_hotkey: str | None
     """Hotkey that swaps the audio output, e.g. ``"alt+insert"``; ``None`` disables it."""
     audio_devices: list[DeviceSpec]
@@ -158,6 +164,8 @@ class Config(TypedDict):
 
 DEFAULT_CONFIG: Config = {
     "target": None,
+    "target_hotkey": None,
+    "target_notify": True,
     "audio_hotkey": "alt+insert",
     "audio_devices": [
         {"name": "FiiO"},
@@ -168,6 +176,8 @@ DEFAULT_CONFIG: Config = {
 
 # Offered in the tray menu; any other hotkey can be typed into config.yaml.
 HOTKEY_PRESETS = (
+    "k45",
+    "k56",
     "alt+insert",
     "ctrl+alt+insert",
     "alt+home",
@@ -183,10 +193,14 @@ CONFIG_HEADER = """\
 #
 # target:        app the media keys are pinned to (pick it from the tray menu),
 #                or null for Windows' default routing.
+# target_hotkey: pins the next open media app, then Windows default, then around
+#                again. Same format as audio_hotkey.
+# target_notify: show a notification after each target_hotkey press (true/false).
 # audio_hotkey:  swaps the audio output, e.g. alt+insert, ctrl+alt+f12, win+shift+a.
 #                Modifiers: ctrl alt shift win. Keys: a-z 0-9 f1-f24 insert delete
 #                home end pageup pagedown up down left right num0-num9 pause
-#                scrolllock space, punctuation. null (or off) disables it.
+#                scrolllock space, punctuation, and the keys keyboard remapping
+#                apps (e.g. AULA) call k45 and k56. null (or off) disables it.
 # audio_devices: the two playback devices to swap between. Each has an id (the tray
 #                menu fills it in) and/or a name; a partial name like "FiiO" is enough.
 # audio_notify:  show a notification after each swap (true/false).
@@ -236,18 +250,20 @@ def _merge_config(saved: object) -> Config:
         return cfg
     if isinstance(saved.get("target"), str):
         cfg["target"] = saved["target"]
-    if "audio_hotkey" in saved:
-        hk = saved["audio_hotkey"]
-        if hk is None or hk is False:  # YAML reads a bare `off` / `no` as False
-            cfg["audio_hotkey"] = None
-        elif isinstance(hk, str):
-            cfg["audio_hotkey"] = hk.strip() or None
+    for key in ("target_hotkey", "audio_hotkey"):
+        if key in saved:
+            hk = saved[key]
+            if hk is None or hk is False:  # YAML reads a bare `off` / `no` as False
+                cfg[key] = None  # type: ignore[literal-required]
+            elif isinstance(hk, str):
+                cfg[key] = hk.strip() or None  # type: ignore[literal-required]
+    for key in ("target_notify", "audio_notify"):
+        if isinstance(saved.get(key), bool):
+            cfg[key] = saved[key]  # type: ignore[literal-required]
     devices = saved.get("audio_devices")
     if isinstance(devices, list):
         specs = [_device_spec(d) for d in devices[:2]]
         cfg["audio_devices"] = (specs + [DeviceSpec(), DeviceSpec()])[:2]
-    if isinstance(saved.get("audio_notify"), bool):
-        cfg["audio_notify"] = saved["audio_notify"]
     return cfg
 
 
@@ -590,6 +606,19 @@ def make_icon(active: bool) -> Image.Image:
     return img
 
 
+def next_target(current: str | None, apps: list[str]) -> str | None:
+    """The target the cycle hotkey moves to after ``current``.
+
+    Goes through ``apps`` in order (the tray menu's order), then Windows
+    default (``None``), then back to the first app. A pinned app that isn't
+    in ``apps`` (it closed) moves on to the first app.
+    """
+    ring: list[str | None] = [*apps, None]
+    if current not in ring:
+        return ring[0]
+    return ring[(ring.index(current) + 1) % len(ring)]
+
+
 class App:
     """Wires together config, the media-session cache, the key hook and the tray."""
 
@@ -601,6 +630,7 @@ class App:
         self.audio_devices: list[audio.Device] = []
         self.audio_default: str | None = None
         self.hotkey_error: str | None = None
+        self.target_hotkey_error: str | None = None
         self.icon = pystray.Icon(
             APP_NAME, make_icon(False), APP_NAME, pystray.Menu(self._menu_items)
         )
@@ -622,6 +652,11 @@ class App:
             get_hotkey=lambda: self.cfg["audio_hotkey"],
             on_press=self.toggler.toggle_async,
             on_status=self._on_hotkey_status,
+        )
+        self.target_hotkeys = audio.HotkeyThread(
+            get_hotkey=lambda: self.cfg["target_hotkey"],
+            on_press=self._cycle_target,
+            on_status=self._on_target_hotkey_status,
         )
         threading.Thread(target=self._poll_audio, name="audio-poll", daemon=True).start()
         self._refresh_ui()
@@ -690,7 +725,34 @@ class App:
         """Re-read config.yaml after a hand edit and apply it."""
         self.cfg = load_config()
         self.hotkeys.reregister()
+        self.target_hotkeys.reregister()
         self._refresh_ui()
+
+    def _hotkey_menu(self, key: str, set_hotkey: Callable[[str | None], None]) -> pystray.Menu:
+        """Hotkey picker for config key ``key``: presets, the current custom one, Disabled."""
+        current = self.cfg[key]  # type: ignore[literal-required]
+        presets = list(HOTKEY_PRESETS)
+        if current and current not in presets:
+            presets.append(current)
+        return pystray.Menu(
+            *[
+                pystray.MenuItem(
+                    audio.format_hotkey(p),
+                    (lambda p: lambda: set_hotkey(p))(p),
+                    checked=(lambda p: lambda _: self.cfg[key] == p)(p),  # type: ignore[literal-required]
+                    radio=True,
+                )
+                for p in presets
+            ],
+            pystray.MenuItem(
+                "Disabled",
+                lambda: set_hotkey(None),
+                checked=lambda _: not self.cfg[key],  # type: ignore[literal-required]
+                radio=True,
+            ),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Other: edit config.yaml…", lambda: self._open_config()),
+        )
 
     def _audio_menu(self) -> pystray.Menu:
         """The "Audio switch" submenu: swap now, the two devices, hotkey, options."""
@@ -704,29 +766,8 @@ class App:
         items.append(pystray.Menu.SEPARATOR)
         for slot in (0, 1):
             items.append(self._device_slot_menu(slot))
-        presets = list(HOTKEY_PRESETS)
-        if hk and hk not in presets:
-            presets.append(hk)
-        hotkey_items = [
-            pystray.MenuItem(
-                audio.format_hotkey(p),
-                (lambda p: lambda: self._set_hotkey(p))(p),
-                checked=(lambda p: lambda _: self.cfg["audio_hotkey"] == p)(p),
-                radio=True,
-            )
-            for p in presets
-        ] + [
-            pystray.MenuItem(
-                "Disabled",
-                lambda: self._set_hotkey(None),
-                checked=lambda _: not self.cfg["audio_hotkey"],
-                radio=True,
-            ),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Other: edit config.yaml…", lambda: self._open_config()),
-        ]
         items += [
-            pystray.MenuItem(f"Hotkey: {hk_label}", pystray.Menu(*hotkey_items)),
+            pystray.MenuItem(f"Hotkey: {hk_label}", self._hotkey_menu("audio_hotkey", self._set_hotkey)),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 "Notify on swap",
@@ -778,6 +819,49 @@ class App:
         save_config(self.cfg)
         self._refresh_ui()
 
+    def _apps(self) -> list[str]:
+        """Apps the menu lists, in menu order: every app with a media session,
+        plus the pinned app if it isn't running."""
+        apps = list(self.media.sessions)
+        if self.target and self.target not in apps:
+            apps.append(self.target)
+        return apps
+
+    def _cycle_target(self) -> None:
+        """Pin the next open media app, or Windows default after the last one.
+
+        Called on the hotkey thread. A pinned app that has closed is skipped.
+        """
+        target = next_target(self.target, list(self.media.sessions))
+        self._set_target(target)
+        if self.cfg["target_notify"]:
+            message = f"Media keys -> {pretty_name(target)}" if target else "Media keys: Windows default"
+            try:
+                self.icon.notify(message, APP_NAME)
+            except Exception:
+                log_exception("Notification failed")
+
+    def _set_target_hotkey(self, hotkey: str | None) -> None:
+        """Change (or with ``None``, disable) the cycle hotkey, save, and re-register it."""
+        self.cfg["target_hotkey"] = hotkey
+        save_config(self.cfg)
+        self.target_hotkeys.reregister()
+
+    def _on_target_hotkey_status(self, error: str | None) -> None:
+        """Record whether the cycle hotkey registered, and tell the user if it didn't."""
+        self.target_hotkey_error = error
+        if error:
+            log_message(f"Next-app hotkey not registered: {error}")
+            try:
+                self.icon.notify(f"Next-app hotkey not active. {error}", APP_NAME)
+            except Exception:
+                pass
+        self.icon.update_menu()
+
+    def _toggle_target_notify(self) -> None:
+        self.cfg["target_notify"] = not self.cfg["target_notify"]
+        save_config(self.cfg)
+
     def _refresh_ui(self) -> None:
         """Update the tray icon color, tooltip, and menu to match current state."""
         t = self.target
@@ -807,9 +891,7 @@ class App:
             ),
             pystray.Menu.SEPARATOR,
         ]
-        apps = list(self.media.sessions)
-        if self.target and self.target not in apps:
-            apps.append(self.target)
+        apps = self._apps()
         if not apps:
             items.append(pystray.MenuItem("(no media apps open)", None, enabled=False))
         for aumid in apps:
@@ -829,8 +911,26 @@ class App:
                     radio=True,
                 )
             )
+        thk = self.cfg["target_hotkey"]
+        thk_label = audio.format_hotkey(thk) if thk else "no hotkey"
+        next_items = [
+            pystray.MenuItem(f"Next app now  ({thk_label})", lambda: self._cycle_target()),
+        ]
+        if self.target_hotkey_error:
+            next_items.append(
+                pystray.MenuItem(f"⚠ Hotkey not active: {self.target_hotkey_error}", None, enabled=False)
+            )
+        next_items += [
+            pystray.MenuItem(f"Hotkey: {thk_label}", self._hotkey_menu("target_hotkey", self._set_target_hotkey)),
+            pystray.MenuItem(
+                "Notify on change",
+                lambda: self._toggle_target_notify(),
+                checked=lambda _: self.cfg["target_notify"],
+            ),
+        ]
         items += [
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Next app", pystray.Menu(*next_items)),
             pystray.MenuItem("Audio switch", self._audio_menu()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(

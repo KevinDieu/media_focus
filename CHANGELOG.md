@@ -10,6 +10,18 @@ To cut a release: bump `__version__` in `media_focus.py`, move the
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-11-27
+
+### Added
+- Next-app hotkey (`target_hotkey`, off by default): each press pins the next
+  open media app, then Windows default, then wraps around. A new "Next app"
+  tray submenu has "Next app now", the hotkey picker, and "Notify on change"
+  (`target_notify`).
+- Hotkeys can use the international keys keyboard remapping apps (e.g. AULA)
+  can assign: `k14`, `k45`, `k56`, `k150`, `k151`. Their key code comes from the
+  current keyboard layout. `k45` and `k56` are in the hotkey presets.
+- `k42` is refused with an explanation: Windows sees it as the backslash key.
+
 ## [1.2.0] - 2026-11-26
 
 ### Changed

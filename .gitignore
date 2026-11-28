@@ -11,3 +11,4 @@ __pycache__/
 
 # Leftover settings file from early versions (settings now live in %APPDATA%\MediaFocus)
 config.json
+aula_backup/

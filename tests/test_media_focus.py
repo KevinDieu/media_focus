@@ -184,6 +184,8 @@ def test_load_config_reads_hand_written_yaml(config_dir):
     config_dir.mkdir()
     (config_dir / "config.yaml").write_text(
         "target: Spotify.exe\n"
+        "target_hotkey: k56\n"
+        "target_notify: off\n"
         "audio_hotkey: ctrl+alt+f12\n"
         "audio_devices:\n"
         "  - name: FiiO\n"
@@ -193,6 +195,8 @@ def test_load_config_reads_hand_written_yaml(config_dir):
     )
     assert mf.load_config() == {
         "target": "Spotify.exe",
+        "target_hotkey": "k56",
+        "target_notify": False,
         "audio_hotkey": "ctrl+alt+f12",
         "audio_devices": [{"name": "FiiO"}, {"name": "Speakers (High Definition Audio Device)"}],
         "audio_notify": False,
@@ -428,6 +432,7 @@ def make_app(target, sessions=None, titles=None):
     app.cfg = copy.deepcopy(mf.DEFAULT_CONFIG)
     app.cfg["target"] = target
     app.audio_devices, app.audio_default, app.hotkey_error = [], None, None
+    app.target_hotkey_error = None
     app.media = SimpleNamespace(
         sessions=sessions or {},
         titles=titles or {},
@@ -486,6 +491,7 @@ def test_menu_lists_running_apps_with_titles_and_missing_target():
         "Windows default (no override)",
         "Chrome  —  Artist - Song",
         "Spotify  (not running)",
+        "Next app",
         "Audio switch",
         "Start with Windows",
         "Quit",
@@ -565,3 +571,68 @@ def test_hotkey_submenu_includes_custom_hotkey():
     items = visible(hotkey_item.submenu)
     assert "Ctrl+Shift+F9" in [str(i.text) for i in items]
     assert [str(i.text) for i in items if i.checked] == ["Ctrl+Shift+F9"]
+
+
+# ---------------------------------------------------------------- target cycling
+
+
+@pytest.mark.parametrize(
+    "current, expected",
+    [
+        ("Plex", "firefox"),
+        ("firefox", "Spotify"),
+        ("Spotify", None),
+        (None, "Plex"),
+        ("closed-app", "Plex"),
+    ],
+)
+def test_next_target_cycles_apps_then_windows_default(current, expected):
+    assert mf.next_target(current, ["Plex", "firefox", "Spotify"]) == expected
+
+
+def test_next_target_with_no_apps_stays_on_windows_default():
+    assert mf.next_target(None, []) is None
+    assert mf.next_target("Plex", []) is None
+
+
+def make_cycling_app(target, sessions):
+    app = make_app(target, sessions={a: [object()] for a in sessions})
+    app.notes = []
+    app.icon = SimpleNamespace(
+        update_menu=lambda: None,
+        notify=lambda msg, title: app.notes.append(msg),
+        icon=None,
+        title="",
+    )
+    app.media.has = lambda a: bool(a) and a in app.media.sessions
+    return app
+
+
+def test_cycle_target_pins_next_app_saves_and_notifies(config_dir):
+    app = make_cycling_app("Plex.exe", ["Plex.exe", "Spotify.exe"])
+    app._cycle_target()
+    assert app.target == "Spotify.exe"
+    assert mf.load_config()["target"] == "Spotify.exe"
+    assert app.notes == ["Media keys -> Spotify"]
+    app._cycle_target()
+    assert app.target is None and app.notes[-1] == "Media keys: Windows default"
+    app._cycle_target()
+    assert app.target == "Plex.exe"
+
+
+def test_cycle_target_respects_notify_off(config_dir):
+    app = make_cycling_app(None, ["Plex.exe"])
+    app.cfg["target_notify"] = False
+    app._cycle_target()
+    assert app.target == "Plex.exe" and app.notes == []
+
+
+def test_next_app_menu_shows_hotkey_and_error():
+    app = make_app(None)
+    app.cfg["target_hotkey"] = "k56"
+    app.target_hotkey_error = "K56: already used by another app"
+    item = next(i for i in app._menu_items() if str(i.text) == "Next app")
+    labels = [str(i.text) for i in visible(item.submenu)]
+    assert labels[0] == "Next app now  (K56)"
+    assert "⚠ Hotkey not active: K56: already used by another app" in labels
+    assert "Hotkey: K56" in labels

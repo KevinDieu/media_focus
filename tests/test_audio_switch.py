@@ -166,3 +166,34 @@ def test_toggle_is_dropped_while_another_is_running(fake_audio):
     finally:
         t._lock.release()
     assert fake_audio["set"] == [] and msgs == []
+
+
+# ---------------------------------------------------------------- keyboard-app keys
+
+
+def test_scan_keys_resolve_through_the_layout(monkeypatch):
+    monkeypatch.setattr(a, "scan_to_vk", lambda sc: {0x73: 0xC1, 0x56: 0xE2}.get(sc, 0))
+    assert a.parse_hotkey("k56") == (0, 0xC1)
+    assert a.parse_hotkey("ctrl+K45") == (a.MOD_CONTROL, 0xE2)
+    assert a.format_hotkey("k56") == "K56"
+    assert a.format_hotkey("ctrl + k45") == "Ctrl+K45"
+
+
+def test_scan_key_without_a_key_code_is_an_error(monkeypatch):
+    monkeypatch.setattr(a, "scan_to_vk", lambda sc: 0)
+    with pytest.raises(a.HotkeyError, match="no key code"):
+        a.parse_hotkey("k150")
+
+
+def test_k42_is_refused_because_it_is_backslash():
+    with pytest.raises(a.HotkeyError, match="backslash"):
+        a.parse_hotkey("k42")
+    assert a.format_hotkey("k42") == "k42"
+
+
+def test_k56_and_k45_resolve_on_a_us_layout():
+    """Real layout lookup; on the US layout these are the free 0xC1 / 0xE2 codes."""
+    if (a.user32.GetKeyboardLayout(0) or 0) & 0xFFFF != 0x0409:
+        pytest.skip("not a US keyboard layout")
+    assert a.parse_hotkey("k56") == (0, 0xC1)
+    assert a.parse_hotkey("k45") == (0, 0xE2)
