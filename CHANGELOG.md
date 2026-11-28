@@ -17,10 +17,12 @@ To cut a release: bump `__version__` in `media_focus.py`, move the
   open media app, then Windows default, then wraps around. A new "Next app"
   tray submenu has "Next app now", the hotkey picker, and "Notify on change"
   (`target_notify`).
-- Hotkeys can use the international keys keyboard remapping apps (e.g. AULA)
-  can assign: `k14`, `k45`, `k56`, `k150`, `k151`. Their key code comes from the
-  current keyboard layout. `k45` and `k56` are in the hotkey presets.
-- `k42` is refused with an explanation: Windows sees it as the backslash key.
+- Hotkeys can use `k45` and `k56`, international keys that keyboard remapping
+  apps (e.g. AULA) can assign. Their key code comes from the current keyboard
+  layout. Both are in the hotkey presets.
+- The other keys those apps offer (`k42`, `k14`, `k150`, `k151`) are refused
+  with the reason: k42 is the backslash key, and the rest give Windows no
+  usable key press.
 
 ## [1.2.0] - 2026-11-26
 

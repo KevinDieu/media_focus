@@ -394,16 +394,17 @@ KEYS: dict[str, tuple[int, str]] = {
 # app and use ``k56`` here. Value: (scan code, display name). Their virtual-key
 # code depends on the keyboard layout, so it's looked up when the hotkey is parsed.
 SCAN_KEYS: dict[str, tuple[int, str]] = {
-    "k14": (0x7D, "K14"),  # JIS Yen
     "k45": (0x56, "K45"),  # ISO extra key left of Z (VK_OEM_102)
     "k56": (0x73, "K56"),  # JIS Ro / Brazilian ABNT C1
-    "k150": (0xF2, "K150"),  # Korean Hangul / LANG1
-    "k151": (0xF1, "K151"),  # Korean Hanja / LANG2
 }
 
-# Keys that look free but aren't: name -> why.
+# The other keys those apps offer, and why they can't be hotkeys (checked on an
+# AULA F108Pro with a US layout).
 UNUSABLE_KEYS = {
     "k42": "K42 is the same key as backslash, so it would take over your backslash key",
+    "k14": "Windows gives K14 no key code, so it can't be a hotkey; use k45 or k56",
+    "k150": "K150 sends only key releases, so it can't be a hotkey; use k45 or k56",
+    "k151": "K151 sends only key releases, so it can't be a hotkey; use k45 or k56",
 }
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)

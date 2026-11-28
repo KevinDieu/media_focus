@@ -182,13 +182,14 @@ def test_scan_keys_resolve_through_the_layout(monkeypatch):
 def test_scan_key_without_a_key_code_is_an_error(monkeypatch):
     monkeypatch.setattr(a, "scan_to_vk", lambda sc: 0)
     with pytest.raises(a.HotkeyError, match="no key code"):
-        a.parse_hotkey("k150")
+        a.parse_hotkey("k56")
 
 
-def test_k42_is_refused_because_it_is_backslash():
-    with pytest.raises(a.HotkeyError, match="backslash"):
-        a.parse_hotkey("k42")
-    assert a.format_hotkey("k42") == "k42"
+@pytest.mark.parametrize("key, why", [("k42", "backslash"), ("k14", "no key code"), ("k150", "releases"), ("k151", "releases")])
+def test_unusable_keyboard_app_keys_are_refused(key, why):
+    with pytest.raises(a.HotkeyError, match=why):
+        a.parse_hotkey(key)
+    assert a.format_hotkey(key) == key
 
 
 def test_k56_and_k45_resolve_on_a_us_layout():
