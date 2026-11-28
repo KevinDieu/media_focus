@@ -16,6 +16,7 @@ Threads:
     asyncio  -- all WinRT media-session calls, owned by :class:`Media`.
     hotkey   -- RegisterHotKey message loops, one per hotkey (target cycle,
                 audio swap).
+    osd      -- the on-screen popup window for hotkey feedback; see :mod:`osd`.
     audio-*  -- device-list polling, and a short-lived worker per swap.
 
 Run with pythonw.exe (or the packaged MediaFocus.exe) to avoid a console window.
@@ -51,10 +52,11 @@ from winrt.windows.media.control import (
 )
 
 import audio_switch as audio
+import osd
 from audio_switch import DeviceSpec
 from winapi import HOOKPROC, kernel32, user32
 
-__version__ = "1.3.0"  # semver; see CHANGELOG.md
+__version__ = "1.4.0"  # semver; see CHANGELOG.md
 
 APP_NAME = "MediaFocus"
 DATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
@@ -154,6 +156,8 @@ class Config(TypedDict):
     """The two playback devices the hotkey swaps between."""
     audio_notify: bool
     """Show a notification after each swap."""
+    notify_sound: bool
+    """Play Windows' notification sound with each hotkey notification."""
 
 
 DEFAULT_CONFIG: Config = {
@@ -166,6 +170,7 @@ DEFAULT_CONFIG: Config = {
         {"name": "Speakers (High Definition Audio Device)"},
     ],
     "audio_notify": True,
+    "notify_sound": True,
 }
 
 HotkeySetting = Literal["target_hotkey", "audio_hotkey"]
@@ -192,7 +197,7 @@ CONFIG_HEADER = """\
 #                or null for Windows' default routing.
 # target_hotkey: pins the next open media app, then Windows default, then around
 #                again. Same format as audio_hotkey.
-# target_notify: show a notification after each target_hotkey press (true/false).
+# target_notify: show a popup after each target_hotkey press (true/false).
 # audio_hotkey:  swaps the audio output, e.g. alt+insert, ctrl+alt+f12, win+shift+a.
 #                Modifiers: ctrl alt shift win. Keys: a-z 0-9 f1-f24 insert delete
 #                home end pageup pagedown up down left right num0-num9 pause
@@ -200,7 +205,8 @@ CONFIG_HEADER = """\
 #                apps (e.g. AULA) call k45 and k56. null (or off) disables it.
 # audio_devices: the two playback devices to swap between. Each has an id (the tray
 #                menu fills it in) and/or a name; a partial name like "FiiO" is enough.
-# audio_notify:  show a notification after each swap (true/false).
+# audio_notify:  show a popup after each swap (true/false).
+# notify_sound:  play Windows' notification sound with those popups (true/false).
 
 """
 
@@ -255,9 +261,10 @@ def _merge_config(saved: object) -> Config:
                 cfg[key] = None
             elif isinstance(hk, str):
                 cfg[key] = hk.strip() or None
-    notify_keys: tuple[Literal["target_notify", "audio_notify"], ...] = (
+    notify_keys: tuple[Literal["target_notify", "audio_notify", "notify_sound"], ...] = (
         "target_notify",
         "audio_notify",
+        "notify_sound",
     )
     for key in notify_keys:
         if isinstance(saved.get(key), bool):
@@ -619,6 +626,11 @@ class App:  # it's the wiring hub
         # Start only after self.media is assigned: the first refresh calls
         # _refresh_ui, which reads self.media.
         self.media.start()
+        try:
+            self.osd: osd.Osd | None = osd.Osd()
+        except OSError:
+            log_exception("On-screen popup unavailable; using Windows notifications")
+            self.osd = None
         self.hook = MediaKeyHook(
             should_capture=lambda vk: self.media.has(self.target),
             on_key=self._on_key,
@@ -665,10 +677,23 @@ class App:  # it's the wiring hub
         """After a swap attempt: refresh the menu's checkmarks and maybe notify."""
         self._poll_audio_once()
         if self.cfg["audio_notify"]:
-            try:
-                self.icon.notify(message, APP_NAME)
-            except Exception:  # a toast is optional
-                log_exception("Notification failed")
+            self._feedback(message)
+
+    def _feedback(self, message: str) -> None:
+        """Hotkey feedback: the on-screen popup (a toast if it's unavailable) and a sound.
+
+        The popup replaces its text at once, so pressing a hotkey repeatedly
+        shows the latest result instead of a queue of slow toasts.
+        """
+        if self.cfg["notify_sound"]:
+            osd.play_sound()
+        if self.osd:
+            self.osd.show(message)
+            return
+        try:
+            self.icon.notify(message, APP_NAME)
+        except Exception:  # a toast is optional
+            log_exception("Notification failed")
 
     def _on_hotkey_status(self, error: str | None) -> None:
         """Record whether the hotkey registered, and tell the user if it didn't."""
@@ -826,13 +851,9 @@ class App:  # it's the wiring hub
         target = next_target(self.target, list(self.media.sessions))
         self._set_target(target)
         if self.cfg["target_notify"]:
-            message = (
-                f"Media keys -> {pretty_name(target)}" if target else "Media keys: Windows default"
+            self._feedback(
+                f"Media keys → {pretty_name(target)}" if target else "Media keys: Windows default"
             )
-            try:
-                self.icon.notify(message, APP_NAME)
-            except Exception:  # a toast is optional
-                log_exception("Notification failed")
 
     def _set_target_hotkey(self, hotkey: str | None) -> None:
         """Change (or with ``None``, disable) the cycle hotkey, save, and re-register it."""
@@ -862,9 +883,9 @@ class App:  # it's the wiring hub
         if t is None:
             tip = "Media keys: Windows default"
         elif active:
-            tip = f"Media keys -> {pretty_name(t)}"
+            tip = f"Media keys → {pretty_name(t)}"
         else:
-            tip = f"Media keys -> {pretty_name(t)} (not running; using Windows default)"
+            tip = f"Media keys → {pretty_name(t)} (not running; using Windows default)"
         self.icon.icon = make_icon(active)
         self.icon.title = tip[:127]  # Windows tooltip limit
         self.icon.update_menu()

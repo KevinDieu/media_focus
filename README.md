@@ -45,7 +45,11 @@ The icon is **green** while it's sending keys to the pinned app. It's **gray** w
 
 ### Next-app hotkey
 
-A hotkey can step the pin through the open media apps, in menu order, then **Windows default**, then back to the first app. For example: Plex → Firefox → Spotify → Windows default → Plex. It's off until you set one in the **Next app** submenu (or `target_hotkey` in config.yaml). The submenu also has **Next app now** and **Notify on change**, which shows a notification naming the new target.
+A hotkey can step the pin through the open media apps, in menu order, then **Windows default**, then back to the first app. For example: Plex → Firefox → Spotify → Windows default → Plex. It's off until you set one in the **Next app** submenu (or `target_hotkey` in config.yaml). The submenu also has **Next app now** and **Notify on change**, which shows a popup naming the new target.
+
+### Hotkey popup
+
+After each hotkey press, a small popup at the bottom of the screen says what happened (`Media keys → Plex`, `Audio → FiiO`), and Windows' notification sound plays. It shows on the monitor with the window you're using. Pressing again replaces the text straight away, so you can tap through the apps quickly. It fades out about a second after the last press. It never takes focus, and clicks go through it. Turn the sound off with `notify_sound: false`. Problems, such as a hotkey another app already took, still use regular Windows notifications.
 
 ### Audio switch
 
@@ -56,10 +60,10 @@ The **Audio switch** submenu has:
 - **Swap now**: does the same thing as the hotkey.
 - **Device 1 / Device 2**: pick the two devices from a list of the playback devices that are connected. The current default is marked *← current*.
 - **Hotkey**: choose from a few presets or turn it off. For any other combination, use **Edit config.yaml…**.
-- **Notify on swap**: shows a notification saying which device it switched to. Windows hides notifications while a fullscreen game is focused, so you may not see it in-game.
+- **Notify on swap**: shows the popup saying which device it switched to. The popup can't draw over a game in exclusive fullscreen, but the sound still plays.
 - **Edit config.yaml… / Reload config.yaml**: opens the settings in Notepad. After you save, choose Reload.
 
-If one of the two devices isn't connected, the hotkey does nothing and the notification says which one is missing.
+If one of the two devices isn't connected, the hotkey does nothing and the popup says which one is missing.
 
 Settings are in `%APPDATA%\MediaFocus\config.yaml`. The file starts with a comment block that explains each setting:
 
@@ -72,6 +76,7 @@ audio_devices:
 - name: FiiO
 - name: Speakers (High Definition Audio Device)
 audio_notify: true
+notify_sound: true
 ```
 
 Saving from the tray menu rewrites the file, so comments you add yourself aren't kept. Versions before 1.2.0 used `config.json`. On first start it's converted to `config.yaml` automatically, and the old file is kept as `config.json.bak`.

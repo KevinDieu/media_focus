@@ -141,7 +141,7 @@ def test_toggle_swaps_back_and_forth(fake_audio: dict[str, Any]) -> None:
     assert t.toggle() == SPK
     assert t.toggle() == FIIO
     assert fake_audio["set"] == [SPK.id, FIIO.id]
-    assert msgs == [f"Audio -> {SPK.name}", f"Audio -> {FIIO.name}"]
+    assert msgs == [f"Audio → {SPK.name}", f"Audio → {FIIO.name}"]
 
 
 def test_toggle_reports_unplugged_device(fake_audio: dict[str, Any]) -> None:

@@ -215,6 +215,7 @@ def test_load_config_reads_hand_written_yaml(config_dir: Path) -> None:
         "audio_hotkey": "ctrl+alt+f12",
         "audio_devices": [{"name": "FiiO"}, {"name": "Speakers (High Definition Audio Device)"}],
         "audio_notify": False,
+        "notify_sound": True,
     }
 
 
@@ -458,6 +459,8 @@ def make_app(
     app.cfg["target"] = target
     app.audio_devices, app.audio_default, app.hotkey_error = [], None, None
     app.target_hotkey_error = None
+    app.cfg["notify_sound"] = False  # tests must not beep
+    app.osd = None
     app.media = SimpleNamespace(
         sessions=sessions or {},
         titles=titles or {},
@@ -499,10 +502,11 @@ def test_app_init_with_pinned_target_survives_first_refresh(
     monkeypatch.setattr(mf.audio, "list_devices", lambda: [])
     monkeypatch.setattr(mf.audio, "get_default", lambda: None)
     monkeypatch.setattr(mf.App, "_poll_audio", lambda self: None)
+    monkeypatch.setattr(mf.osd, "Osd", lambda: None)
 
     app = mf.App()
     assert app.media.has("Spotify.exe")
-    assert app.icon.title == "Media keys -> Spotify"
+    assert app.icon.title == "Media keys → Spotify"
     assert not (config_dir / "error.log").exists()
 
 
@@ -630,12 +634,8 @@ def test_next_target_with_no_apps_stays_on_windows_default() -> None:
 def make_cycling_app(target: str | None, sessions: list[str]) -> Any:
     app = make_app(target, sessions={a: [object()] for a in sessions})
     app.notes = []
-    app.icon = SimpleNamespace(
-        update_menu=lambda: None,
-        notify=lambda msg, title: app.notes.append(msg),
-        icon=None,
-        title="",
-    )
+    app.osd = SimpleNamespace(show=app.notes.append)
+    app.icon = SimpleNamespace(update_menu=lambda: None, icon=None, title="")
     app.media.has = lambda a: bool(a) and a in app.media.sessions
     return app
 
@@ -646,7 +646,7 @@ def test_cycle_target_pins_next_app_saves_and_notifies() -> None:
     app._cycle_target()
     assert app.target == "Spotify.exe"
     assert mf.load_config()["target"] == "Spotify.exe"
-    assert app.notes == ["Media keys -> Spotify"]
+    assert app.notes == ["Media keys → Spotify"]
     app._cycle_target()
     assert app.target is None and app.notes[-1] == "Media keys: Windows default"
     app._cycle_target()
@@ -670,3 +670,29 @@ def test_next_app_menu_shows_hotkey_and_error() -> None:
     assert labels[0] == "Next app now  (K56)"
     assert "⚠ Hotkey not active: K56: already used by another app" in labels
     assert "Hotkey: K56" in labels
+
+
+# ---------------------------------------------------------------- hotkey feedback
+
+
+def test_feedback_plays_sound_and_shows_popup(monkeypatch: pytest.MonkeyPatch) -> None:
+    sounds: list[int] = []
+    monkeypatch.setattr(mf.osd, "play_sound", lambda: sounds.append(1))
+    app = make_cycling_app(None, [])
+    app.cfg["notify_sound"] = True
+    app._feedback("Audio → FiiO")
+    assert app.notes == ["Audio → FiiO"] and sounds == [1]
+
+
+def test_feedback_falls_back_to_a_toast_without_the_popup() -> None:
+    app = make_cycling_app(None, [])
+    app.osd = None
+    toasts: list[str] = []
+    app.icon.notify = lambda msg, title: toasts.append(msg)
+    app._feedback("Audio → FiiO")
+    assert toasts == ["Audio → FiiO"]
+
+
+def test_osd_sits_centered_above_the_taskbar() -> None:
+    # 1920x1080 monitor at x=1920 with a 48 px taskbar, 200x40 popup, 96 DPI.
+    assert mf.osd.place((1920, 0, 3840, 1032), (200, 40), 96) == (2780, 928)

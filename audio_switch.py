@@ -579,7 +579,7 @@ class AudioToggler:
         Args:
             get_pair: Returns the two config entries.
             on_result: Called with a one-line message after each attempt,
-                e.g. ``"Audio -> Speakers (High Definition Audio Device)"``.
+                e.g. ``"Audio → Speakers (High Definition Audio Device)"``.
         """
         self.get_pair = get_pair
         self.on_result = on_result
@@ -618,7 +618,7 @@ class AudioToggler:
                 )
                 return None
             set_default(target.id)
-            self.on_result(f"Audio -> {target.name}")
+            self.on_result(f"Audio → {target.name}")
             return target
         finally:
             self._lock.release()

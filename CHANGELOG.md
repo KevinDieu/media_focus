@@ -10,6 +10,18 @@ To cut a release: bump `__version__` in `media_focus.py`, move the
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-11-27
+
+### Changed
+- Hotkey feedback uses MediaFocus's own on-screen popup instead of Windows
+  notifications. It replaces its text at once on every press, so tapping the
+  next-app or audio hotkey repeatedly no longer queues up slow toasts. It
+  appears bottom-center on the monitor you're using, fades out about a second
+  after the last press, never takes focus, and lets clicks through.
+- Windows' notification sound still plays with each press; `notify_sound: false`
+  turns it off.
+- Messages use an arrow: `Media keys → Plex`, `Audio → FiiO`.
+
 ## [1.3.0] - 2026-11-27
 
 ### Added
