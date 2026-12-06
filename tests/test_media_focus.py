@@ -40,15 +40,26 @@ class FakeSession:
         artist: str = "",
         title: str = "",
         props: bool = True,
+        can_seek: bool = True,
     ) -> None:
         self.source_app_user_model_id = aumid
         self.playing = playing
+        self.can_seek = can_seek
         self._props = SimpleNamespace(artist=artist, title=title) if props else None
         self.calls: list[str] = []
 
     def get_playback_info(self) -> SimpleNamespace:
         status = mf.Status.PLAYING if self.playing else mf.Status.PAUSED
-        return SimpleNamespace(playback_status=status)
+        controls = SimpleNamespace(
+            is_fast_forward_enabled=self.can_seek, is_rewind_enabled=self.can_seek
+        )
+        return SimpleNamespace(playback_status=status, controls=controls)
+
+    async def try_fast_forward_async(self) -> None:
+        self.calls.append("fast_forward")
+
+    async def try_rewind_async(self) -> None:
+        self.calls.append("rewind")
 
     async def try_get_media_properties_async(self) -> SimpleNamespace | None:
         return self._props
@@ -66,12 +77,16 @@ class FakeSession:
         self.calls.append("stop")
 
 
-def make_media(sessions: list[FakeSession], on_change: Callable[[], None] = lambda: None) -> Any:
+def make_media(
+    sessions: list[FakeSession],
+    on_change: Callable[[], None] = lambda: None,
+    current: FakeSession | None = None,
+) -> Any:
     """Build a Media without starting its thread or calling WinRT."""
     m = cast(Any, mf.Media.__new__(mf.Media))
     m.on_change = on_change
-    m.manager = SimpleNamespace(get_sessions=lambda: sessions)
-    m.sessions, m.titles = {}, {}
+    m.manager = SimpleNamespace(get_sessions=lambda: sessions, get_current_session=lambda: current)
+    m.sessions, m.titles, m.current = {}, {}, None
     return m
 
 
@@ -223,7 +238,24 @@ def test_load_config_reads_hand_written_yaml(config_dir: Path) -> None:
         "audio_notify": False,
         "notify_sound": True,
         "app_names": {},
+        "seek_apps": [mf.WSA_AUMID],
     }
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("seek_apps: [Plex.exe, ' ', 5]\n", ["Plex.exe"]),
+        ("seek_apps:\n", []),
+        ("seek_apps: []\n", []),
+        ("seek_apps: Plex.exe\n", [mf.WSA_AUMID]),  # not a list -> default
+        ("target: x\n", [mf.WSA_AUMID]),  # missing -> default
+    ],
+)
+def test_load_config_seek_apps(config_dir: Path, text: str, expected: list[str]) -> None:
+    config_dir.mkdir()
+    (config_dir / "config.yaml").write_text(text, encoding="utf-8")
+    assert mf.load_config()["seek_apps"] == expected
 
 
 @pytest.mark.parametrize("value", ["off", "no", "null", "~", "''"])
@@ -416,6 +448,37 @@ def test_send_maps_each_key_to_its_action(vk: int, call: str) -> None:
     assert s.calls == [call]
 
 
+@pytest.mark.parametrize(
+    "vk, call",
+    [(NEXT, "fast_forward"), (PREV, "rewind"), (PLAY_PAUSE, "toggle"), (STOP, "stop")],
+)
+def test_send_with_seek_jumps_instead_of_skipping(vk: int, call: str) -> None:
+    s = FakeSession("a")
+    m = make_media([s])
+    asyncio.run(m.refresh())
+    asyncio.run(m._send("a", vk, seek=True))
+    assert s.calls == [call]
+
+
+def test_send_with_seek_falls_back_to_skip_when_app_cannot_seek() -> None:
+    s = FakeSession("a", can_seek=False)
+    m = make_media([s])
+    asyncio.run(m.refresh())
+    asyncio.run(m._send("a", NEXT, seek=True))
+    asyncio.run(m._send("a", PREV, seek=True))
+    assert s.calls == ["next", "previous"]
+
+
+def test_refresh_records_current_session() -> None:
+    a, b = FakeSession("a"), FakeSession("b")
+    m = make_media([a, b], current=b)
+    asyncio.run(m.refresh())
+    assert m.current == "b"
+    m.manager.get_current_session = lambda: None
+    asyncio.run(m.refresh())
+    assert m.current is None
+
+
 def test_send_targets_playing_session_when_app_has_several() -> None:
     paused, playing = FakeSession("a"), FakeSession("a", playing=True)
     m = make_media([paused, playing])
@@ -471,9 +534,11 @@ def make_app(
     app.media = SimpleNamespace(
         sessions=sessions or {},
         titles=titles or {},
+        current=None,
         sent=[],
     )
-    app.media.send = lambda aumid, vk: app.media.sent.append((aumid, vk))
+    app.media.has = lambda a: bool(a) and a in app.media.sessions
+    app.media.send = lambda aumid, vk, seek=False: app.media.sent.append((aumid, vk, seek))
     return app
 
 
@@ -532,6 +597,7 @@ def test_menu_lists_running_apps_with_titles_and_missing_target() -> None:
         "Chrome  —  Artist - Song",
         "Spotify  (not running)",
         "Next app",
+        "Next/Prev jump instead of skip",
         "Audio switch",
         "Start with Windows",
         "Quit",
@@ -562,15 +628,62 @@ def test_menu_radio_checks_follow_target() -> None:
 
 
 def test_on_key_forwards_to_target() -> None:
-    app = make_app("Spotify.exe")
+    app = make_app("Spotify.exe", sessions={"Spotify.exe": [object()]})
     app._on_key(PLAY_PAUSE)
-    assert app.media.sent == [("Spotify.exe", PLAY_PAUSE)]
+    assert app.media.sent == [("Spotify.exe", PLAY_PAUSE, False)]
 
 
 def test_on_key_does_nothing_when_unpinned() -> None:
     app = make_app(None)
     app._on_key(PLAY_PAUSE)
     assert not app.media.sent
+
+
+def test_on_key_seeks_in_pinned_seek_app() -> None:
+    app = make_app(mf.WSA_AUMID, sessions={mf.WSA_AUMID: [object()]})
+    app._on_key(NEXT)
+    app._on_key(PLAY_PAUSE)
+    assert app.media.sent == [(mf.WSA_AUMID, NEXT, True), (mf.WSA_AUMID, PLAY_PAUSE, True)]
+
+
+@pytest.mark.parametrize("target", [None, "closed.exe"])
+def test_route_takes_next_prev_for_current_seek_app(target: str | None) -> None:
+    """Unpinned (or pinned app closed): Windows routes keys, except Next/Prev
+    for a seek app that is Windows' current session."""
+    app = make_app(target, sessions={mf.WSA_AUMID: [object()]})
+    app.media.current = mf.WSA_AUMID
+    assert app._route(NEXT) == mf.WSA_AUMID
+    assert app._route(PREV) == mf.WSA_AUMID
+    assert app._route(PLAY_PAUSE) is None
+    app._on_key(PREV)
+    assert app.media.sent == [(mf.WSA_AUMID, PREV, True)]
+
+
+def test_route_leaves_current_non_seek_app_to_windows() -> None:
+    app = make_app(None, sessions={"Plex.exe": [object()]})
+    app.media.current = "Plex.exe"
+    assert app._route(NEXT) is None
+
+
+def test_route_prefers_pinned_app_over_current_seek_app() -> None:
+    app = make_app("Plex.exe", sessions={"Plex.exe": [object()], mf.WSA_AUMID: [object()]})
+    app.media.current = mf.WSA_AUMID
+    assert app._route(NEXT) == "Plex.exe"
+    app._on_key(NEXT)
+    assert app.media.sent == [("Plex.exe", NEXT, False)]
+
+
+@pytest.mark.usefixtures("config_dir")
+def test_seek_menu_toggles_and_saves() -> None:
+    app = make_app(None, sessions={"Plex.exe": [object()]})
+    menu = visible(app._seek_menu())
+    assert [(str(i.text), i.checked) for i in menu] == [
+        ("Plex", False),
+        ("Android apps  (not running)", True),
+    ]
+    menu[0](None)  # click Plex
+    menu[1](None)  # click Android apps
+    assert mf.load_config()["seek_apps"] == ["Plex.exe"]
 
 
 def visible(menu: Any) -> list[Any]:

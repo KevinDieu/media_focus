@@ -47,6 +47,10 @@ The icon is **green** while it's sending keys to the pinned app. It's **gray** w
 
 A hotkey can step the pin through the open media apps, in menu order, then **Windows default**, then back to the first app. For example: Plex → Firefox → Spotify → Windows default → Plex. It's off until you set one in the **Next app** submenu (or `target_hotkey` in config.yaml). The submenu also has **Next app now** and **Notify on change**, which shows a popup naming the new target.
 
+### Jump instead of skip
+
+In audiobook apps, Next and Previous skip whole chapters. For the apps ticked in **Next/Prev jump instead of skip**, MediaFocus sends fast-forward and rewind instead, so the keys jump by the app's own jump length (Audible's is set in its Player settings). This works when the app is pinned, and also on Windows default when the app is the one Windows is sending media keys to. Play/Pause is unchanged. **Android apps** (Windows Subsystem for Android, where Audible runs) is ticked by default. All Android apps share that one entry. If an app doesn't support fast-forward, the keys skip as usual. The list is `seek_apps` in config.yaml.
+
 ### App names
 
 Windows identifies each media app by an app ID. MediaFocus shows the name Windows has registered for that ID (the one in the Start menu), so `308046B0AF4A39CB` shows as Firefox. Some apps report an ID that says nothing about them. Spotify, for example, reports `Chromium.` followed by a code that every unbranded Chromium-based app run by your Windows user shares. Those show as "Chromium app". To name one, choose **Edit config.yaml…**. The file lists the IDs of the apps with media open right now. Copy the ID into `app_names`:

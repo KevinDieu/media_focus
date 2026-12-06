@@ -6,6 +6,10 @@ hook and sends them straight to the chosen app's Windows media session
 guess. If the pinned app has no media session open, the key passes through to
 Windows as usual.
 
+For apps listed in ``seek_apps`` (Android apps such as Audible, by default),
+Next/Previous jump forward/back instead of skipping a track or chapter, whether
+the app is pinned or is just Windows' current media session.
+
 A global hotkey cycles the pinned app through the open media apps and Windows'
 default. Another swaps the default audio output between two devices; see
 :mod:`audio_switch`.
@@ -58,7 +62,7 @@ import osd
 from audio_switch import DeviceSpec
 from winapi import HOOKPROC, kernel32, user32
 
-__version__ = "1.5.0"  # semver; see CHANGELOG.md
+__version__ = "1.6.0"  # semver; see CHANGELOG.md
 
 APP_NAME = "MediaFocus"
 DATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
@@ -80,6 +84,10 @@ MEDIA_KEYS: frozenset[int] = frozenset(
         VK_MEDIA_PLAY_PAUSE,
     }
 )
+SEEK_KEYS: frozenset[int] = frozenset({VK_MEDIA_NEXT_TRACK, VK_MEDIA_PREV_TRACK})
+"""Keys that jump forward/back instead of skipping in a ``seek_apps`` app."""
+
+WSA_AUMID = "MicrosoftCorporationII.WindowsSubsystemForAndroid_8wekyb3d8bbwe!App"
 
 # Friendly names for AppUserModelIDs that aren't self-explanatory.
 KNOWN_APPS: dict[str, str] = {
@@ -90,7 +98,7 @@ KNOWN_APPS: dict[str, str] = {
     "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic": "Media Player",
     "Microsoft.ZuneVideo_8wekyb3d8bbwe!Microsoft.ZuneVideo": "Movies & TV",
     # All Android apps share the subsystem's single session ID.
-    "MicrosoftCorporationII.WindowsSubsystemForAndroid_8wekyb3d8bbwe!App": "Android apps",
+    WSA_AUMID: "Android apps",
 }
 
 
@@ -175,6 +183,9 @@ class Config(TypedDict):
     """Play Windows' notification sound with each hotkey notification."""
     app_names: dict[str, str]
     """AppUserModelID -> the name to show for it, for apps whose ID says nothing useful."""
+    seek_apps: list[str]
+    """AppUserModelIDs whose Next/Previous keys jump forward/back (the app's own
+    jump length, set in the app) instead of skipping track or chapter."""
 
 
 DEFAULT_CONFIG: Config = {
@@ -189,6 +200,8 @@ DEFAULT_CONFIG: Config = {
     "audio_notify": True,
     "notify_sound": True,
     "app_names": {},
+    # Audible in Windows Subsystem for Android: Next/Previous would skip whole chapters.
+    "seek_apps": [WSA_AUMID],
 }
 
 HotkeySetting = Literal["target_hotkey", "audio_hotkey"]
@@ -228,6 +241,8 @@ CONFIG_HEADER = """\
 # app_names:     names to show for apps whose ID is unhelpful, as  app ID: name.
 #                e.g.  Chromium.Z2NVAA35CF3JFJCXYQJQQLKK2I: Spotify
 #                "Edit config.yaml…" in the tray lists the IDs of the apps open now.
+# seek_apps:     app IDs whose Next/Previous keys jump forward/back (the app's own
+#                jump length) instead of skipping track or chapter. [] for none.
 
 """
 
@@ -295,6 +310,11 @@ def _merge_config(saved: object) -> Config:
         cfg["app_names"] = {
             str(k): str(v).strip() for k, v in names.items() if isinstance(v, str) and v.strip()
         }
+    seek = saved.get("seek_apps")
+    if seek is None and "seek_apps" in saved:  # a bare `seek_apps:` means none
+        cfg["seek_apps"] = []
+    elif isinstance(seek, list):
+        cfg["seek_apps"] = [s.strip() for s in seek if isinstance(s, str) and s.strip()]
     devices = saved.get("audio_devices")
     if isinstance(devices, list):
         specs = [_device_spec(d) for d in devices[:2]]
@@ -390,6 +410,8 @@ class Media:
             several sessions (e.g. multiple browser tabs).
         titles: AppUserModelID -> ``"Artist - Title"`` of what it's playing,
             preferring a session that is currently playing.
+        current: AppUserModelID of Windows' current session (the one an
+            un-intercepted media key goes to), or ``None``.
     """
 
     def __init__(self, on_change: Callable[[], None]) -> None:
@@ -406,6 +428,7 @@ class Media:
         self.manager: SessionManager | None = None
         self.sessions: dict[str, list[Session]] = {}
         self.titles: dict[str, str] = {}
+        self.current: str | None = None
         self._ready = threading.Event()
 
     def start(self) -> None:
@@ -433,6 +456,9 @@ class Media:
         self.manager = await SessionManager.request_async()
         # WinRT fires this on a thread-pool thread; hop back onto our loop.
         self.manager.add_sessions_changed(
+            lambda *_: self.loop.call_soon_threadsafe(self._schedule_refresh)
+        )
+        self.manager.add_current_session_changed(
             lambda *_: self.loop.call_soon_threadsafe(self._schedule_refresh)
         )
         await self.refresh()
@@ -472,6 +498,11 @@ class Media:
                     titles[aumid] = t
             except Exception:  # a title is optional
                 pass
+        try:
+            cur = self.manager.get_current_session()
+            self.current = cur.source_app_user_model_id if cur else None
+        except Exception:  # only used for seek_apps routing; keep the rest working
+            self.current = None
         changed = (sessions.keys() != self.sessions.keys()) or titles != self.titles
         self.sessions, self.titles = sessions, titles
         if changed:
@@ -496,16 +527,18 @@ class Media:
         """
         return bool(aumid) and aumid in self.sessions
 
-    def send(self, aumid: str, vk: int) -> None:
+    def send(self, aumid: str, vk: int, seek: bool = False) -> None:
         """Asynchronously deliver a media key to an app. Returns immediately.
 
         Args:
             aumid: Target app's AppUserModelID.
             vk: One of the ``VK_MEDIA_*`` virtual-key codes.
+            seek: Turn Next/Previous into fast-forward/rewind (a jump of the
+                app's own length) where the session supports them.
         """
-        asyncio.run_coroutine_threadsafe(self._send(aumid, vk), self.loop)
+        asyncio.run_coroutine_threadsafe(self._send(aumid, vk, seek), self.loop)
 
-    async def _send(self, aumid: str, vk: int) -> None:
+    async def _send(self, aumid: str, vk: int, seek: bool = False) -> None:
         """Perform the media action for ``vk`` on ``aumid``'s session, then refresh."""
         group = self.sessions.get(aumid) or []
         if not group:
@@ -516,9 +549,15 @@ class Media:
             if vk == VK_MEDIA_PLAY_PAUSE:
                 await s.try_toggle_play_pause_async()
             elif vk == VK_MEDIA_NEXT_TRACK:
-                await s.try_skip_next_async()
+                if seek and s.get_playback_info().controls.is_fast_forward_enabled:
+                    await s.try_fast_forward_async()
+                else:
+                    await s.try_skip_next_async()
             elif vk == VK_MEDIA_PREV_TRACK:
-                await s.try_skip_previous_async()
+                if seek and s.get_playback_info().controls.is_rewind_enabled:
+                    await s.try_rewind_async()
+                else:
+                    await s.try_skip_previous_async()
             elif vk == VK_MEDIA_STOP:
                 await s.try_stop_async()
         except Exception:  # app may have quit
@@ -668,7 +707,7 @@ class App:  # it's the wiring hub
             log_exception("On-screen popup unavailable; using Windows notifications")
             self.osd = None
         self.hook = MediaKeyHook(
-            should_capture=lambda vk: self.media.has(self.target),
+            should_capture=lambda vk: self._route(vk) is not None,
             on_key=self._on_key,
         )
         # Audio output switching.
@@ -857,11 +896,26 @@ class App:  # it's the wiring hub
         ] or [pystray.MenuItem("(no playback devices)", None, enabled=False)]
         return pystray.MenuItem(f"Device {slot + 1}: {title}", pystray.Menu(*entries))
 
+    def _route(self, vk: int) -> str | None:
+        """The app a media key should be sent to by MediaFocus, or ``None`` to let it pass.
+
+        The pinned app, if it has a session. Otherwise Windows routes the key
+        itself, except Next/Previous for a ``seek_apps`` app that is Windows'
+        current session: those are intercepted so they can jump instead of skip.
+        Called on the hook thread, so it reads only cached state.
+        """
+        if self.media.has(self.target):
+            return self.target
+        current = self.media.current
+        if vk in SEEK_KEYS and current in self.cfg["seek_apps"] and self.media.has(current):
+            return current
+        return None
+
     def _on_key(self, vk: int) -> None:
-        """Forward a swallowed media key to the pinned app (called on the hook thread)."""
-        target = self.target  # re-read: it may have been unpinned since should_capture
-        if target is not None:
-            self.media.send(target, vk)
+        """Forward a swallowed media key to its app (called on the hook thread)."""
+        aumid = self._route(vk)  # re-check: the target may have changed since should_capture
+        if aumid is not None:
+            self.media.send(aumid, vk, seek=aumid in self.cfg["seek_apps"])
 
     @property
     def target(self) -> str | None:
@@ -910,6 +964,31 @@ class App:  # it's the wiring hub
             except Exception:  # a toast is optional
                 pass
         self.icon.update_menu()
+
+    def _toggle_seek(self, aumid: str) -> None:
+        """Add ``aumid`` to ``seek_apps`` or take it out, and save."""
+        apps = self.cfg["seek_apps"]
+        if aumid in apps:
+            apps.remove(aumid)
+        else:
+            apps.append(aumid)
+        save_config(self.cfg)
+
+    def _seeks(self, aumid: str) -> bool:
+        return aumid in self.cfg["seek_apps"]
+
+    def _seek_menu(self) -> pystray.Menu:
+        """The "Next/Prev jump instead of skip" submenu: a check item per app."""
+        apps = self._apps() + [a for a in self.cfg["seek_apps"] if a not in self._apps()]
+        entries = [
+            pystray.MenuItem(
+                self.app_name(a) + ("" if a in self.media.sessions else "  (not running)"),
+                bind(self._toggle_seek, a),
+                checked=bind(self._seeks, a),
+            )
+            for a in apps
+        ] or [pystray.MenuItem("(no media apps open)", None, enabled=False)]
+        return pystray.Menu(*entries)
 
     def _toggle_target_notify(self) -> None:
         self.cfg["target_notify"] = not self.cfg["target_notify"]
@@ -989,6 +1068,7 @@ class App:  # it's the wiring hub
         items += [
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Next app", pystray.Menu(*next_items)),
+            pystray.MenuItem("Next/Prev jump instead of skip", self._seek_menu()),
             pystray.MenuItem("Audio switch", self._audio_menu()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(

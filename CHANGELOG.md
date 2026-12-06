@@ -10,6 +10,16 @@ To cut a release: bump `__version__` in `media_focus.py`, move the
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-06
+
+### Added
+- Next/Previous can jump forward/back instead of skipping a track or chapter,
+  per app: tick the app under **Next/Prev jump instead of skip** (or list it in
+  `seek_apps` in config.yaml). The jump length is the app's own (for Audible,
+  set in its Player settings). It works when the app is pinned, and on Windows
+  default when it's the app Windows is sending media keys to.
+- Android apps (Audible in Windows Subsystem for Android) jump by default.
+
 ## [1.5.0] - 2026-11-27
 
 ### Added
