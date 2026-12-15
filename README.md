@@ -45,7 +45,7 @@ The icon is **green** while it's sending keys to the pinned app. It's **gray** w
 
 ### Next-app hotkey
 
-A hotkey can step the pin through the open media apps, in menu order, then **Windows default**, then back to the first app. For example: Plex → Firefox → Spotify → Windows default → Plex. It's off until you set one in the **Next app** submenu (or `target_hotkey` in config.yaml). The submenu also has **Next app now** and **Notify on change**, which shows a popup naming the new target.
+A hotkey switches the pin between the open media apps and **Windows default**, like Alt+Tab: one press goes back to the app you had pinned before. Quick presses keep walking down the list, most recently pinned first, then apps you haven't pinned yet. If you pause for more than 2 seconds (`cycle_reset_seconds` in config.yaml), the next press starts from the top again. Before you've pinned anything, the order is the menu's. MediaFocus forgets the order when it restarts. It's off until you set one in the **Next app** submenu (or `target_hotkey` in config.yaml). The submenu also has **Next app now** and **Notify on change**, which shows a popup naming the new target.
 
 ### Jump instead of skip
 

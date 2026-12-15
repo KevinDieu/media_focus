@@ -11,7 +11,7 @@ Next/Previous jump forward/back instead of skipping a track or chapter, whether
 the app is pinned or is just Windows' current media session.
 
 A global hotkey cycles the pinned app through the open media apps and Windows'
-default. Another swaps the default audio output between two devices; see
+default, most recently pinned first (like Alt+Tab). Another swaps the default audio output between two devices; see
 :mod:`audio_switch`.
 
 Threads:
@@ -62,7 +62,7 @@ import osd
 from audio_switch import DeviceSpec
 from winapi import HOOKPROC, kernel32, user32
 
-__version__ = "1.6.0"  # semver; see CHANGELOG.md
+__version__ = "1.7.0"  # semver; see CHANGELOG.md
 
 APP_NAME = "MediaFocus"
 DATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
@@ -173,6 +173,9 @@ class Config(TypedDict):
     """Hotkey that pins the next media app (see :func:`next_target`); ``None`` disables it."""
     target_notify: bool
     """Show a notification after each target change made with the hotkey."""
+    cycle_reset_seconds: float
+    """Presses of ``target_hotkey`` closer together than this are one walk down the
+    recent list; after a longer pause the next press starts from the top again."""
     audio_hotkey: str | None
     """Hotkey that swaps the audio output, e.g. ``"alt+insert"``; ``None`` disables it."""
     audio_devices: list[DeviceSpec]
@@ -192,6 +195,7 @@ DEFAULT_CONFIG: Config = {
     "target": None,
     "target_hotkey": None,
     "target_notify": True,
+    "cycle_reset_seconds": 2.0,
     "audio_hotkey": "alt+insert",
     "audio_devices": [
         {"name": "FiiO"},
@@ -226,9 +230,12 @@ CONFIG_HEADER = """\
 #
 # target:        app the media keys are pinned to (pick it from the tray menu),
 #                or null for Windows' default routing.
-# target_hotkey: pins the next open media app, then Windows default, then around
-#                again. Same format as audio_hotkey.
+# target_hotkey: pins another open media app (or Windows default), most recently
+#                pinned first, like Alt+Tab. Same format as audio_hotkey.
 # target_notify: show a popup after each target_hotkey press (true/false).
+# cycle_reset_seconds: presses of target_hotkey closer together than this walk on
+#                down the list; after a longer pause the next press starts from
+#                the top again (the app you were on before).
 # audio_hotkey:  swaps the audio output, e.g. alt+insert, ctrl+alt+f12, win+shift+a.
 #                Modifiers: ctrl alt shift win. Keys: a-z 0-9 f1-f24 insert delete
 #                home end pageup pagedown up down left right num0-num9 pause
@@ -305,6 +312,10 @@ def _merge_config(saved: object) -> Config:
     for key in notify_keys:
         if isinstance(saved.get(key), bool):
             cfg[key] = saved[key]
+    reset = saved.get("cycle_reset_seconds")
+    # bool is an int subclass: `yes` must not read as 1 second.
+    if isinstance(reset, int | float) and not isinstance(reset, bool) and reset > 0:
+        cfg["cycle_reset_seconds"] = float(reset)
     names = saved.get("app_names")
     if isinstance(names, dict):
         cfg["app_names"] = {
@@ -669,17 +680,25 @@ def bind(fn: Callable[..., object], *args: object) -> Callable[..., object]:
     return lambda *_: fn(*args)
 
 
-def next_target(current: str | None, apps: list[str]) -> str | None:
-    """The target the cycle hotkey moves to after ``current``.
+def touch(mru: list[str | None], target: str | None) -> list[str | None]:
+    """``mru`` with ``target`` moved (or added) to the front."""
+    return [target, *(m for m in mru if m != target)]
 
-    Goes through ``apps`` in order (the tray menu's order), then Windows
-    default (``None``), then back to the first app. A pinned app that isn't
-    in ``apps`` (it closed) moves on to the first app.
+
+def cycle_ring(current: str | None, mru: list[str | None], apps: list[str]) -> list[str | None]:
+    """The order the cycle hotkey steps through, starting at ``current``.
+
+    ``current`` first, then the rest by when they were last pinned (``mru``,
+    most recent first), then apps never pinned in ``apps`` (menu) order, then
+    Windows default (``None``) if it hasn't been pinned yet. Apps that aren't in
+    ``apps`` (they closed) are dropped, except ``current``, so a closed pin
+    still moves on to the next one.
     """
-    ring: list[str | None] = [*apps, None]
-    if current not in ring:
-        return ring[0]
-    return ring[(ring.index(current) + 1) % len(ring)]
+    ring: list[str | None] = [current]
+    for t in (*mru, *apps, None):
+        if t not in ring and (t is None or t in apps):
+            ring.append(t)
+    return ring
 
 
 class App:  # it's the wiring hub
@@ -694,6 +713,7 @@ class App:  # it's the wiring hub
         self.audio_default: str | None = None
         self.hotkey_error: str | None = None
         self.target_hotkey_error: str | None = None
+        self._init_cycle()
         self.icon = pystray.Icon(
             APP_NAME, make_icon(False), APP_NAME, pystray.Menu(self._menu_items)
         )
@@ -923,6 +943,15 @@ class App:  # it's the wiring hub
         return self.cfg.get("target")
 
     def _set_target(self, aumid: str | None) -> None:
+        """Pin media keys to ``aumid`` (``None`` to unpin) from the menu.
+
+        Puts it at the top of the recent list and ends any cycle-hotkey attempt.
+        """
+        self._mru = touch(touch(self._mru, self.target), aumid)
+        self._cycle_ring = []
+        self._pin(aumid)
+
+    def _pin(self, aumid: str | None) -> None:
         """Pin media keys to ``aumid`` (``None`` to unpin), save, and update the UI."""
         self.cfg["target"] = aumid
         save_config(self.cfg)
@@ -936,13 +965,42 @@ class App:  # it's the wiring hub
             apps.append(self.target)
         return apps
 
-    def _cycle_target(self) -> None:
-        """Pin the next open media app, or Windows default after the last one.
+    def _init_cycle(self) -> None:
+        """Empty recent list and no cycle-hotkey attempt in progress."""
+        self._mru: list[str | None] = []
+        """Targets by when they were last pinned, most recent first (not saved)."""
+        self._cycle_ring: list[str | None] = []
+        """The current attempt's order, frozen at its first press; empty between attempts."""
+        self._cycle_pos = 0
+        self._cycle_base: list[str | None] = []
+        """:attr:`_mru` as it was when the attempt started."""
+        self._cycle_last = 0.0
 
-        Called on the hotkey thread. A pinned app that has closed is skipped.
+    def _cycle_target(self) -> None:
+        """Pin the next app in the recent list (see :func:`cycle_ring`).
+
+        Presses less than ``cycle_reset_seconds`` apart are one attempt that
+        walks on down the list as it stood at the first press. After a longer
+        pause the next press starts over from the top, like releasing Alt in
+        Alt+Tab. Apps that close during an attempt are skipped. Called on the
+        hotkey thread.
         """
-        target = next_target(self.target, list(self.media.sessions))
-        self._set_target(target)
+        now = time.monotonic()
+        apps = list(self.media.sessions)
+        if not self._cycle_ring or now - self._cycle_last > self.cfg["cycle_reset_seconds"]:
+            self._cycle_base = touch(self._mru, self.target)
+            self._cycle_ring = cycle_ring(self.target, self._cycle_base, apps)
+            self._cycle_pos = 0
+        self._cycle_last = now
+        ring = self._cycle_ring
+        for _ in ring:
+            self._cycle_pos = (self._cycle_pos + 1) % len(ring)
+            if ring[self._cycle_pos] is None or ring[self._cycle_pos] in apps:
+                break
+        target = ring[self._cycle_pos]
+        # Recent order as if the attempt ended here: where it started stays second.
+        self._mru = touch(self._cycle_base, target)
+        self._pin(target)
         if self.cfg["target_notify"]:
             self._feedback(
                 f"Media keys → {self.app_name(target)}" if target else "Media keys: Windows default"

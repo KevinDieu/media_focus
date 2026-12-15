@@ -233,6 +233,7 @@ def test_load_config_reads_hand_written_yaml(config_dir: Path) -> None:
         "target": "Spotify.exe",
         "target_hotkey": "k56",
         "target_notify": False,
+        "cycle_reset_seconds": 2.0,
         "audio_hotkey": "ctrl+alt+f12",
         "audio_devices": [{"name": "FiiO"}, {"name": "Speakers (High Definition Audio Device)"}],
         "audio_notify": False,
@@ -529,6 +530,7 @@ def make_app(
     app.cfg["target"] = target
     app.audio_devices, app.audio_default, app.hotkey_error = [], None, None
     app.target_hotkey_error = None
+    app._init_cycle()
     app.cfg["notify_sound"] = False  # tests must not beep
     app.osd = None
     app.media = SimpleNamespace(
@@ -730,25 +732,50 @@ def test_hotkey_submenu_includes_custom_hotkey() -> None:
 # ---------------------------------------------------------------- target cycling
 
 
-@pytest.mark.parametrize(
-    "current, expected",
-    [
-        ("Plex", "firefox"),
-        ("firefox", "Spotify"),
-        ("Spotify", None),
-        (None, "Plex"),
-        ("closed-app", "Plex"),
-    ],
-)
-def test_next_target_cycles_apps_then_windows_default(
-    current: str | None, expected: str | None
-) -> None:
-    assert mf.next_target(current, ["Plex", "firefox", "Spotify"]) == expected
+def test_cycle_ring_without_history_uses_menu_order_then_windows_default() -> None:
+    assert mf.cycle_ring("firefox", [], ["Plex", "firefox", "Spotify"]) == [
+        "firefox",
+        "Plex",
+        "Spotify",
+        None,
+    ]
 
 
-def test_next_target_with_no_apps_stays_on_windows_default() -> None:
-    assert mf.next_target(None, []) is None
-    assert mf.next_target("Plex", []) is None
+def test_cycle_ring_puts_most_recently_pinned_first() -> None:
+    # Pinned Plex, then Windows default, then Spotify; firefox never pinned.
+    mru = ["Spotify", None, "Plex"]
+    assert mf.cycle_ring("Spotify", mru, ["Plex", "firefox", "Spotify"]) == [
+        "Spotify",
+        None,
+        "Plex",
+        "firefox",
+    ]
+
+
+def test_cycle_ring_drops_closed_apps_but_starts_from_a_closed_pin() -> None:
+    assert mf.cycle_ring("gone", ["gone", "old", "Plex"], ["Plex"]) == ["gone", "Plex", None]
+
+
+def test_cycle_ring_with_no_apps_is_just_windows_default() -> None:
+    assert mf.cycle_ring(None, [], []) == [None]
+    assert mf.cycle_ring(None, ["Plex"], []) == [None]
+
+
+class FakeClock:
+    """Stands in for time.monotonic so tests decide how far apart presses are."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    c = FakeClock()
+    monkeypatch.setattr(mf.time, "monotonic", c)
+    return c
 
 
 def make_cycling_app(target: str | None, sessions: list[str]) -> Any:
@@ -760,25 +787,116 @@ def make_cycling_app(target: str | None, sessions: list[str]) -> Any:
     return app
 
 
-@pytest.mark.usefixtures("config_dir")
-def test_cycle_target_pins_next_app_saves_and_notifies() -> None:
-    app = make_cycling_app("Plex.exe", ["Plex.exe", "Spotify.exe"])
+def press(app: Any, clock: FakeClock, after: float) -> str | None:
+    """Press the cycle hotkey ``after`` seconds after the previous event; return the new pin."""
+    clock.now += after
     app._cycle_target()
-    assert app.target == "Spotify.exe"
+    return app.target
+
+
+@pytest.mark.usefixtures("config_dir")
+def test_cycle_target_pins_next_app_saves_and_notifies(clock: FakeClock) -> None:
+    app = make_cycling_app("Plex.exe", ["Plex.exe", "Spotify.exe"])
+    assert press(app, clock, 0) == "Spotify.exe"
     assert mf.load_config()["target"] == "Spotify.exe"
     assert app.notes == ["Media keys → Spotify"]
-    app._cycle_target()
-    assert app.target is None and app.notes[-1] == "Media keys: Windows default"
-    app._cycle_target()
-    assert app.target == "Plex.exe"
+    assert press(app, clock, 0.5) is None
+    assert app.notes[-1] == "Media keys: Windows default"
+    assert press(app, clock, 0.5) == "Plex.exe"
 
 
 @pytest.mark.usefixtures("config_dir")
-def test_cycle_target_respects_notify_off() -> None:
+def test_cycle_target_respects_notify_off(clock: FakeClock) -> None:
     app = make_cycling_app(None, ["Plex.exe"])
     app.cfg["target_notify"] = False
-    app._cycle_target()
-    assert app.target == "Plex.exe" and not app.notes
+    assert press(app, clock, 0) == "Plex.exe" and not app.notes
+
+
+@pytest.mark.usefixtures("config_dir")
+def test_single_press_goes_back_to_previous_app(clock: FakeClock) -> None:
+    """Like Alt+Tab: one press returns to the app pinned before this one."""
+    app = make_cycling_app(None, ["Plex", "firefox", "Spotify"])
+    app._set_target("Plex")  # from the tray menu
+    clock.now += 60
+    app._set_target("Spotify")
+    assert press(app, clock, 60) == "Plex"
+    assert press(app, clock, 10) == "Spotify"
+    assert press(app, clock, 10) == "Plex"
+
+
+@pytest.mark.usefixtures("config_dir")
+def test_quick_presses_walk_down_the_recent_list(clock: FakeClock) -> None:
+    app = make_cycling_app(None, ["Plex", "firefox", "Spotify"])
+    app._set_target("Plex")
+    app._set_target("Spotify")
+    # Recent order: Spotify, Plex, Windows default (start), then firefox (never pinned).
+    assert press(app, clock, 60) == "Plex"
+    assert press(app, clock, 0.5) is None
+    assert press(app, clock, 0.5) == "firefox"
+    assert press(app, clock, 0.5) == "Spotify"
+    assert press(app, clock, 0.5) == "Plex"
+
+
+@pytest.mark.usefixtures("config_dir")
+def test_pause_ends_the_attempt_and_next_press_starts_from_the_top(clock: FakeClock) -> None:
+    app = make_cycling_app(None, ["Plex", "firefox", "Spotify"])
+    app._set_target("Plex")
+    app._set_target("Spotify")
+    assert press(app, clock, 60) == "Plex"
+    assert press(app, clock, 0.5) is None  # landed on Windows default; came from Spotify
+    assert press(app, clock, 3) == "Spotify"  # new attempt: back where we came from
+    assert press(app, clock, 3) is None
+
+
+@pytest.mark.usefixtures("config_dir")
+def test_reset_time_comes_from_config(clock: FakeClock) -> None:
+    app = make_cycling_app(None, ["Plex", "firefox", "Spotify"])
+    app.cfg["cycle_reset_seconds"] = 5.0
+    app._set_target("Plex")
+    app._set_target("Spotify")
+    assert press(app, clock, 60) == "Plex"
+    assert press(app, clock, 3) is None  # 3 s < 5 s: still the same attempt
+    app.cfg["cycle_reset_seconds"] = 1.0
+    assert press(app, clock, 3) == "Spotify"  # 3 s > 1 s: new attempt
+
+
+@pytest.mark.usefixtures("config_dir")
+def test_app_closing_mid_attempt_is_skipped(clock: FakeClock) -> None:
+    app = make_cycling_app(None, ["Plex", "firefox", "Spotify"])
+    app._set_target("Plex")
+    app._set_target("Spotify")
+    assert press(app, clock, 60) == "Plex"
+    del app.media.sessions["firefox"]
+    assert press(app, clock, 0.5) is None
+    assert press(app, clock, 0.5) == "Spotify"
+
+
+@pytest.mark.usefixtures("config_dir")
+def test_menu_pick_ends_the_attempt(clock: FakeClock) -> None:
+    app = make_cycling_app(None, ["Plex", "firefox", "Spotify"])
+    app._set_target("Plex")
+    app._set_target("Spotify")
+    assert press(app, clock, 60) == "Plex"
+    clock.now += 0.5
+    app._set_target("firefox")
+    # Within the reset time, but the menu pick started over: back to Plex.
+    assert press(app, clock, 0.5) == "Plex"
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("cycle_reset_seconds: 3.5\n", 3.5),
+        ("cycle_reset_seconds: 4\n", 4.0),
+        ("cycle_reset_seconds: -1\n", 2.0),
+        ("cycle_reset_seconds: yes\n", 2.0),
+        ("cycle_reset_seconds: soon\n", 2.0),
+    ],
+)
+def test_load_config_cycle_reset_seconds(config_dir: Path, text: str, expected: float) -> None:
+    config_dir.mkdir()
+    (config_dir / "config.yaml").write_text(text, encoding="utf-8")
+    assert mf.load_config()["cycle_reset_seconds"] == expected
 
 
 def test_next_app_menu_shows_hotkey_and_error() -> None:
