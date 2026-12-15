@@ -233,7 +233,7 @@ def test_load_config_reads_hand_written_yaml(config_dir: Path) -> None:
         "target": "Spotify.exe",
         "target_hotkey": "k56",
         "target_notify": False,
-        "cycle_reset_seconds": 2.0,
+        "cycle_reset_seconds": 12.0,
         "audio_hotkey": "ctrl+alt+f12",
         "audio_devices": [{"name": "FiiO"}, {"name": "Speakers (High Definition Audio Device)"}],
         "audio_notify": False,
@@ -820,8 +820,8 @@ def test_single_press_goes_back_to_previous_app(clock: FakeClock) -> None:
     clock.now += 60
     app._set_target("Spotify")
     assert press(app, clock, 60) == "Plex"
-    assert press(app, clock, 10) == "Spotify"
-    assert press(app, clock, 10) == "Plex"
+    assert press(app, clock, 30) == "Spotify"
+    assert press(app, clock, 30) == "Plex"
 
 
 @pytest.mark.usefixtures("config_dir")
@@ -844,8 +844,23 @@ def test_pause_ends_the_attempt_and_next_press_starts_from_the_top(clock: FakeCl
     app._set_target("Spotify")
     assert press(app, clock, 60) == "Plex"
     assert press(app, clock, 0.5) is None  # landed on Windows default; came from Spotify
-    assert press(app, clock, 3) == "Spotify"  # new attempt: back where we came from
-    assert press(app, clock, 3) is None
+    assert press(app, clock, 13) == "Spotify"  # new attempt: back where we came from
+    assert press(app, clock, 13) is None
+
+
+@pytest.mark.usefixtures("config_dir")
+def test_fumbling_with_pauses_under_the_default_reset_time_is_one_attempt(
+    clock: FakeClock,
+) -> None:
+    """Pauses of several seconds (e.g. checking a game) don't make a stop count as used."""
+    app = make_cycling_app(None, ["Plex", "firefox", "Spotify"])
+    app._set_target("Plex")
+    app._set_target("Spotify")
+    assert press(app, clock, 60) == "Plex"
+    assert press(app, clock, 8) is None
+    assert press(app, clock, 11) == "firefox"
+    # Settled on firefox: after the reset time, one press goes back to Spotify.
+    assert press(app, clock, 13) == "Spotify"
 
 
 @pytest.mark.usefixtures("config_dir")
@@ -888,9 +903,9 @@ def test_menu_pick_ends_the_attempt(clock: FakeClock) -> None:
     [
         ("cycle_reset_seconds: 3.5\n", 3.5),
         ("cycle_reset_seconds: 4\n", 4.0),
-        ("cycle_reset_seconds: -1\n", 2.0),
-        ("cycle_reset_seconds: yes\n", 2.0),
-        ("cycle_reset_seconds: soon\n", 2.0),
+        ("cycle_reset_seconds: -1\n", 12.0),
+        ("cycle_reset_seconds: yes\n", 12.0),
+        ("cycle_reset_seconds: soon\n", 12.0),
     ],
 )
 def test_load_config_cycle_reset_seconds(config_dir: Path, text: str, expected: float) -> None:

@@ -15,12 +15,13 @@ To cut a release: bump `__version__` in `media_focus.py`, move the
 ### Changed
 - The next-app hotkey works like Alt+Tab: one press goes back to the app you
   had pinned before. Pressing again quickly walks on down the list, most
-  recently pinned first. After a pause, the next press starts from the top
-  again. The order resets when MediaFocus restarts.
+  recently pinned first, even after a pause of a few seconds. An app only counts
+  as used once you've stayed on it for 12 seconds; after that, the next press
+  starts from the top again. The order resets when MediaFocus restarts.
 
 ### Added
-- `cycle_reset_seconds` in config.yaml (default 2) sets how long a pause
-  between presses ends one walk down the list.
+- `cycle_reset_seconds` in config.yaml (default 12) sets how long you have to
+  stay on an app before it counts as used.
 
 ## [1.6.0] - 2026-12-06
 

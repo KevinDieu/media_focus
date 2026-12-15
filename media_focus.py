@@ -195,7 +195,8 @@ DEFAULT_CONFIG: Config = {
     "target": None,
     "target_hotkey": None,
     "target_notify": True,
-    "cycle_reset_seconds": 2.0,
+    # Long enough to fumble through the list mid-game without each stop counting as used.
+    "cycle_reset_seconds": 12.0,
     "audio_hotkey": "alt+insert",
     "audio_devices": [
         {"name": "FiiO"},
@@ -234,8 +235,9 @@ CONFIG_HEADER = """\
 #                pinned first, like Alt+Tab. Same format as audio_hotkey.
 # target_notify: show a popup after each target_hotkey press (true/false).
 # cycle_reset_seconds: presses of target_hotkey closer together than this walk on
-#                down the list; after a longer pause the next press starts from
-#                the top again (the app you were on before).
+#                down the list. An app only counts as used once you've stayed on
+#                it this long; then the next press starts from the top again
+#                (the app you were on before). Default 12.
 # audio_hotkey:  swaps the audio output, e.g. alt+insert, ctrl+alt+f12, win+shift+a.
 #                Modifiers: ctrl alt shift win. Keys: a-z 0-9 f1-f24 insert delete
 #                home end pageup pagedown up down left right num0-num9 pause
