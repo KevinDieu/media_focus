@@ -10,8 +10,14 @@ To cut a release: bump `__version__` in `media_focus.py`, move the
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-16
+
 ### Added
 - MIT license.
+
+### Fixed
+- `build.ps1` no longer installs packages into your system Python. It uses the
+  active virtual environment, or creates `.venv` in the project folder.
 
 ## [1.7.0] - 2026-12-14
 

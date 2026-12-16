@@ -23,7 +23,7 @@ Run `install.ps1` as your normal user, not from an admin window. It asks for adm
 3. Sets MediaFocus to start when you log in.
 4. Launches it.
 
-`build.ps1` uses the active virtual environment's Python, or `python` on your PATH if none is active. To use a different Python, pass `-Python <path\to\python.exe>`. After changing the code, run both scripts again to update the installed copy.
+`build.ps1` installs its build packages into the active virtual environment. If none is active, it creates `.venv` in the project folder with the `python` on your PATH, so your system Python is left alone. To use a different Python, pass `-Python <path\to\python.exe>`. After changing the code, run both scripts again to update the installed copy.
 
 To uninstall:
 

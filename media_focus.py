@@ -62,7 +62,7 @@ import osd
 from audio_switch import DeviceSpec
 from winapi import HOOKPROC, kernel32, user32
 
-__version__ = "1.7.0"  # semver; see CHANGELOG.md
+__version__ = "1.7.1"  # semver; see CHANGELOG.md
 
 APP_NAME = "MediaFocus"
 DATA_DIR = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
