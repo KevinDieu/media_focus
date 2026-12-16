@@ -10,6 +10,9 @@ To cut a release: bump `__version__` in `media_focus.py`, move the
 
 ## [Unreleased]
 
+### Added
+- MIT license.
+
 ## [1.7.0] - 2026-12-14
 
 ### Changed
